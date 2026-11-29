@@ -20,3 +20,19 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm audit --audit-level high
       - run: pnpm verify
+  infrastructure:
+    name: Validate Terraform
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd
+        with:
+          terraform_version: 1.16.0
+          terraform_wrapper: false
+      - run: terraform -chdir=infra/production fmt -check
+      - run: terraform -chdir=infra/production init -input=false
+      - run: terraform -chdir=infra/production validate
+      - run: node --check infra/production/import-existing-access.mjs
+      - run: node --check infra/production/deploy-worker.mjs

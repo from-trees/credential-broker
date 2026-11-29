@@ -5,3 +5,7 @@ dist/
 .dev.vars*
 wrangler.*.private.json*
 auth.json
+.terraform/
+*.tfstate*
+*.tfplan
+*.tfvars
