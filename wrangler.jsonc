@@ -5,9 +5,33 @@
   "compatibility_date": "2026-07-30",
   "workers_dev": false,
   "preview_urls": false,
-  "observability": { "enabled": false },
-  "durable_objects": {
-    "bindings": [{ "name": "CREDENTIALS", "class_name": "Credential" }]
+  "observability": {
+    "enabled": false
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Credential"] }]
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "CREDENTIALS",
+        "class_name": "Credential"
+      },
+      {
+        "name": "NATIVE_CODEX",
+        "class_name": "NativeCodexCredential"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "Credential"
+      ]
+    },
+    {
+      "tag": "v2",
+      "new_sqlite_classes": [
+        "NativeCodexCredential"
+      ]
+    }
+  ]
 }

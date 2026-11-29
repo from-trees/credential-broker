@@ -1,17 +1,25 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
 import { test } from "node:test";
 import { build } from "esbuild";
 import { convertV4MiniflareOptions, Miniflare } from "miniflare";
+import { withNativeCodexCache } from "../runtime/native-auth.mjs";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 
 const { outputFiles: [worker] } = await build({
   stdin: {
     loader: "ts", resolveDir: process.cwd(), contents: `
       export { default } from "./src/index";
+      import { NativeCodexCredential } from "./src/native-codex";
+      export class NativeFixture extends NativeCodexCredential {
+        async expire() {
+          const record = await this.ctx.storage.get("native-codex");
+          await this.ctx.storage.put("native-codex", { ...record, lease: { ...record.lease, expiresAt: 0 } });
+        }
+      }
       import { Credential } from "./src/credential";
       export class Fixture extends Credential {
         provider(id) {
@@ -59,7 +67,10 @@ function start(dir, active = "first", outboundService) {
   return new Miniflare(convertV4MiniflareOptions({
     modules: [{ type: "ESModule", path: "test-worker.mjs", contents: worker.text }],
     compatibilityDate: "2026-07-30",
-    durableObjects: { CREDENTIALS: { className: "Fixture", useSQLite: true } },
+    durableObjects: {
+      CREDENTIALS: { className: "Fixture", useSQLite: true },
+      NATIVE_CODEX: { className: "NativeFixture", useSQLite: true },
+    },
     resourcePersistencePath: dir || undefined,
     outboundService,
     bindings: {
@@ -178,4 +189,60 @@ test("signed Access credentials require the intended audience and an enrolled su
   assert.deepEqual(await accepted.json(), { enrollment: "unavailable", account: null });
   assert.equal((await status("employee", "test-audience")).status, 403);
   assert.equal((await status("owner", "different-audience")).status, 403);
+});
+
+function nativeAuth(version, subject = "synthetic-user") {
+  const data = Buffer.from(JSON.stringify({ sub: subject })).toString("base64url");
+  return JSON.stringify({ auth_mode: "chatgpt", OPENAI_API_KEY: null, tokens: {
+    account_id: "synthetic-workspace", access_token: "synthetic-access-" + version,
+    refresh_token: "synthetic-refresh-" + version, id_token: "e30." + data + ".eA",
+  } });
+}
+
+test("native refresh survives a Worker restart and can be checked in only by the lease holder", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "broker-native-state-"));
+  let runtime = start(dir);
+  try {
+    async function native() {
+      return (await runtime.getDurableObjectNamespace("NATIVE_CODEX")).getByName("trusted-native-runner");
+    }
+    let account = await native();
+    assert.equal((await account.checkout("run")).kind, "reauthorize");
+    assert.equal((await withNativeCodexCache(account, "enroll", async () => 1)).kind, "login_failed");
+    const enrolled = await withNativeCodexCache(account, "enroll", async ({ home, env }) => {
+      assert.equal(env.OPENAI_API_KEY, undefined);
+      await writeFile(join(home, "auth.json"), nativeAuth(1), { mode: 0o600 });
+      return 0;
+    });
+    assert.equal(enrolled.kind, "saved");
+    const checkouts = await Promise.all(Array.from({ length: 6 }, () => account.checkout("run")));
+    const active = checkouts.filter((item) => item.kind === "granted");
+    assert.equal(active.length, 1);
+    const lease = active[0];
+    assert.equal(await account.checkin("unrelated-lease", nativeAuth(2)), false);
+    await assert.rejects(account.checkin(lease.leaseId, nativeAuth(2, "other-user")), /native_account_changed/);
+    await assert.rejects(account.checkin(lease.leaseId, '{"auth_mode":"apikey"}'), /invalid_native_cache/);
+    assert.equal(await account.checkin(lease.leaseId, nativeAuth(2)), true);
+    assert.equal(await account.checkin(lease.leaseId, nativeAuth(2)), true);
+    assert.equal(await account.checkin(lease.leaseId, nativeAuth(3)), false);
+    await runtime.dispose();
+    runtime = start(dir, "second");
+    account = await native();
+    const completed = await withNativeCodexCache(account, "run", async ({ home }) => {
+      const file = join(home, "auth.json");
+      assert.equal(await readFile(file, "utf8"), nativeAuth(2));
+      await writeFile(file, nativeAuth(3));
+      return { status: "task_failed" };
+    });
+    assert.equal(completed.kind, "saved");
+    assert.equal(completed.result.status, "task_failed");
+    assert.equal((await account.status()).version, 3);
+    assert.equal((await account.checkout("run")).auth, nativeAuth(3));
+    await account.expire();
+    assert.equal((await account.status()).health, "reauthorize");
+    assert.equal((await account.checkout("run")).kind, "reauthorize");
+  } finally {
+    await runtime.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
 });

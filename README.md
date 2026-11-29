@@ -2,7 +2,7 @@
 
 A Cloudflare Worker foundation for owning renewable credentials and delegating short-lived access to trusted applications. The Worker includes a Cloudflare Access-gated status page. Durable Objects own encrypted credential state and refresh schedules.
 
-The initial foundation has no enabled authentication provider. Real enrollment and application delivery require a supported hosted authentication contract for the intended ChatGPT Business workspace and a reviewed integration.
+The native Codex path uses CLI device authorization and keeps the rotating auth cache in encrypted Durable Object storage. Production enrollment requires a trusted runner and service binding. See the native Codex guide for setup and current limits.
 
 ```sh
 pnpm install --frozen-lockfile

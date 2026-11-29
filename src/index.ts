@@ -1,9 +1,11 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
 import { createRemoteJWKSet, jwtVerify } from "jose";
 import { Credential } from "./credential";
+import { nativeCredential, type NativeCodexBindings } from "./native-codex";
 
 export { Credential };
-interface Env {
+export { NativeCodexCredential, NativeCodexRunner } from "./native-codex";
+interface Env extends NativeCodexBindings {
   CREDENTIALS: DurableObjectNamespace<Credential>;
   ADMIN_HOST?: string;
   ACCESS_ISSUER?: string;
@@ -42,7 +44,7 @@ async function identify(request: Request, env: Env) {
     const roles = JSON.parse(env.ADMIN_ROLES ?? "{}") as Record<string, Role>;
     const role = Object.hasOwn(roles, subject) ? roles[subject] : undefined;
     if (role !== "owner" && role !== "credential_admin" && role !== "operator" && role !== "developer") return null;
-    return { role, namespace: JSON.stringify([issuer, subject, "codex"]) };
+    return { role, subject, namespace: JSON.stringify([issuer, subject, "codex"]) };
   } catch {
     return null;
   }
@@ -61,7 +63,7 @@ h2{font-size:1.25rem;margin:0}p{max-width:55ch;margin:.5rem 0 0}
 </style>
 <header>Credential Broker</header><main><h1>Connected accounts</h1><section>
 <h2>ChatGPT Business enrollment unavailable</h2>
-<p>Enrollment requires an OpenAI-supported authorization flow for hosted ChatGPT Business usage.</p>
+<p>Device authorization starts in a trusted native Codex runner. Browser enrollment is unavailable.</p>
 </section></main></html>`;
 
 export default class Broker extends WorkerEntrypoint<Env> {
@@ -75,7 +77,8 @@ export default class Broker extends WorkerEntrypoint<Env> {
     if (url.pathname === "/") return reply(html, 200, "text/html; charset=utf-8");
     try {
       const account = await this.env.CREDENTIALS.getByName(identity.namespace).status();
-      return reply(JSON.stringify({ enrollment: "unavailable", account }), 200, "application/json");
+      const native = await nativeCredential(this.env, identity.subject)?.status();
+      return reply(JSON.stringify({ enrollment: "unavailable", account, native }), 200, "application/json");
     } catch {
       return reply("Status unavailable", 503);
     }

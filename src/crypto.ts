@@ -11,7 +11,7 @@ export interface Envelope {
   ciphertext: ArrayBuffer;
 }
 
-export async function keyring(env: KeyBindings) {
+export async function keyring<T = Tokens>(env: KeyBindings) {
   const raw = env.KEYRING_STORE ? await env.KEYRING_STORE.get() : env.KEYRING;
   const config = JSON.parse(raw ?? "null") as { active: string; keys: Record<string, string> } | null;
   if (!config || typeof config.active !== "string" || !Object.hasOwn(config.keys, config.active)) {
@@ -28,7 +28,7 @@ export async function keyring(env: KeyBindings) {
     new TextEncoder().encode(JSON.stringify(["broker/tokens/v1", owner, id, version]));
   return {
     active: config.active,
-    async seal(owner: string, version: number, tokens: Tokens): Promise<Envelope> {
+    async seal(owner: string, version: number, tokens: T): Promise<Envelope> {
       const id = config.active;
       const iv = crypto.getRandomValues(new Uint8Array(12));
       const plaintext = new TextEncoder().encode(JSON.stringify(tokens));
@@ -37,12 +37,12 @@ export async function keyring(env: KeyBindings) {
       );
       return { keyId: id, iv, ciphertext };
     },
-    async open(owner: string, version: number, envelope: Envelope): Promise<Tokens> {
+    async open(owner: string, version: number, envelope: Envelope): Promise<T> {
       const { keyId, iv, ciphertext } = envelope;
       const plaintext = await crypto.subtle.decrypt(
         { name: "AES-GCM", iv, additionalData: aad(owner, keyId, version) }, await importKey(keyId), ciphertext,
       );
-      return JSON.parse(new TextDecoder().decode(plaintext)) as Tokens;
+      return JSON.parse(new TextDecoder().decode(plaintext)) as T;
     },
   };
 }
