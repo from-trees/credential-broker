@@ -7,4 +7,6 @@
 
 The status response may include provider, account label, health, authorized application IDs, version, expiry, next alarm, last renewal and recent fixed-code events. Time fields are Unix milliseconds. It never includes a credential or encryption key. Failed verification returns 403. Unrecognized paths return 404. Other methods return 405.
 
-The foundation exposes no application endpoint. The internal Durable Object access contract grants only an access token, its expiry and version after explicit credential authorization. Treat all future access-token responses as sensitive.
+## Planned application interfaces
+
+The private Cloudflare service binding and the external HTTPS machine API will resolve callers to broker application identities and use the same credential-level authorization rules. The broker will verify external workload identities directly over HTTPS. API routes and provider-specific response formats will be defined when the first application integration lands. Neither application interface is enabled in the foundation. See [application access](architecture.md#application-access).
