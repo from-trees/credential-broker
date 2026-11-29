@@ -1,0 +1,45 @@
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+
+const {
+  CI, GITHUB_ACTIONS, GITHUB_EVENT_NAME, GITHUB_REF, TF_VAR_broker_host: host,
+  BROKER_ACCESS_ISSUER: issuer, BROKER_ACCESS_AUDIENCE: audience, BROKER_ADMIN_ROLES: roles,
+} = process.env;
+
+if (CI !== "true" || GITHUB_ACTIONS !== "true" || GITHUB_EVENT_NAME !== "push" || GITHUB_REF !== "refs/heads/main") {
+  throw new Error("Production deployment runs only from GitHub Actions on main.");
+}
+if (!host || !/^[a-z0-9.-]+\.[a-z]+$/.test(host) || !issuer ||
+    !/^https:\/\/[a-z0-9-]+\.cloudflareaccess\.com$/.test(issuer) ||
+    !audience || !/^[a-f0-9]{64}$/.test(audience)) {
+  throw new Error("Cloudflare Access deployment inputs are missing or invalid.");
+}
+
+const adminRoles = JSON.parse(roles ?? "null");
+if (!adminRoles || Object.keys(adminRoles).length !== 1 || Object.values(adminRoles)[0] !== "owner") {
+  throw new Error("The initial deployment requires one approved Cloudflare Access subject with the owner role.");
+}
+
+const config = JSON.parse(readFileSync("wrangler.jsonc", "utf8"));
+delete config.$schema;
+config.main = resolve(config.main);
+config.routes = [{ pattern: host, custom_domain: true }];
+config.vars = { ADMIN_HOST: host, ACCESS_ISSUER: issuer, ACCESS_AUDIENCE: audience };
+
+const directory = mkdtempSync(join(tmpdir(), "credential-broker-release-"));
+try {
+  const configPath = join(directory, "wrangler.json");
+  const secretsPath = join(directory, "secrets.json");
+  writeFileSync(configPath, JSON.stringify(config), { mode: 0o600 });
+  writeFileSync(secretsPath, JSON.stringify({ ADMIN_ROLES: roles }), { mode: 0o600 });
+  const deploy = spawnSync("pnpm", ["exec", "wrangler", "deploy", "--config", configPath,
+    "--secrets-file", secretsPath, "--message", "Reviewed commit " + process.env.GITHUB_SHA,
+  ], { encoding: "utf8", timeout: 180_000 });
+  const version = /^Current Version ID: ([a-f0-9-]+)$/m.exec(deploy.stdout ?? "")?.[1];
+  if (deploy.status !== 0 || !version) throw new Error("Wrangler deployment did not return a verified version.");
+  console.log("Cloudflare Worker version " + version);
+} finally {
+  rmSync(directory, { recursive: true, force: true });
+}
