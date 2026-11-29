@@ -15,6 +15,29 @@ const { outputFiles: [worker] } = await build({
       export { default } from "./src/index";
       import { NativeCodexCredential } from "./src/native-codex";
       export class NativeFixture extends NativeCodexCredential {
+        async nativeRunner(leaseId, init) {
+          if (init?.method === "POST") {
+            const arguments_ = JSON.parse(init.body);
+            await this.ctx.storage.put("fixture-runner", { leaseId, ...arguments_ });
+            return new Response(null, { status: 202 });
+          }
+          const operation = await this.ctx.storage.get("fixture-runner");
+          if (!operation || operation.leaseId !== leaseId) return new Response(null, { status: 404 });
+          if (operation.mode === "maintain") return Response.json({
+            state: "finished", ok: true, auth: operation.auth.replaceAll("-1", "-2"),
+          });
+          const complete = await this.ctx.storage.get("fixture-auth");
+          return Response.json(complete ? { state: "finished", ok: true, auth: complete } : {
+            state: "running", output: "Native device prompt. Continue only if you started this login in Codex.",
+          });
+        }
+        async stopNativeRunner() { await this.ctx.storage.delete("fixture-runner"); }
+        finishEnrollment(auth) { return this.ctx.storage.put("fixture-auth", auth); }
+        async makeMaintenanceDue() {
+          const record = await this.ctx.storage.get("native-codex");
+          await this.ctx.storage.put("native-codex", { ...record, nextMaintenance: Date.now() - 1 });
+          await this.ctx.storage.setAlarm(Date.now() + 20);
+        }
         async expire() {
           const record = await this.ctx.storage.get("native-codex");
           await this.ctx.storage.put("native-codex", { ...record, lease: { ...record.lease, expiresAt: 0 } });
@@ -59,7 +82,7 @@ const { outputFiles: [worker] } = await build({
   bundle: true, format: "esm", external: ["cloudflare:workers"], write: false,
 });
 
-function start(dir, active = "first", outboundService) {
+function start(dir, active = "first", outboundService, consoleEnabled = false) {
   const keys = {
     first: Buffer.alloc(32, 7).toString("base64"),
     second: Buffer.alloc(32, 8).toString("base64"),
@@ -77,6 +100,7 @@ function start(dir, active = "first", outboundService) {
       ADMIN_HOST: "broker.example", ACCESS_ISSUER: "https://team.cloudflareaccess.com",
       ACCESS_AUDIENCE: "test-audience", ADMIN_ROLES: '{"owner":"owner"}',
       KEYRING: JSON.stringify({ active, keys }),
+      ...(consoleEnabled ? { NATIVE_CODEX_CONSOLE: "enabled", NATIVE_CODEX_OWNER_SUBJECT: "owner" } : {}),
     },
   }));
 }
@@ -245,4 +269,42 @@ test("native refresh survives a Worker restart and can be checked in only by the
     await runtime.dispose();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("the owner can start the native console and alarms save enrollment and maintain its session", async (t) => {
+  const { publicKey, privateKey } = await generateKeyPair("RS256");
+  const jwk = { ...await exportJWK(publicKey), kid: "native-console-fixture" };
+  const runtime = start(false, "first", () => Response.json({ keys: [jwk] }), true);
+  t.after(() => runtime.dispose());
+  const issuer = "https://team.cloudflareaccess.com";
+  const ownerAssertion = await new SignJWT({ email: "owner@example.com" })
+    .setProtectedHeader({ alg: "RS256", kid: jwk.kid }).setIssuer(issuer)
+    .setAudience("test-audience").setSubject("owner").setIssuedAt().setExpirationTime("5m").sign(privateKey);
+  const admin = "https://broker.example";
+  const consoleUrl = admin + "/v1/admin/native-console";
+  const headers = { "Cf-Access-Jwt-Assertion": ownerAssertion, Origin: admin };
+  assert.equal((await runtime.dispatchFetch(consoleUrl, { method: "POST" })).status, 403);
+  assert.equal((await runtime.dispatchFetch(consoleUrl, {
+    method: "POST", headers: { ...headers, Origin: "https://other.example" },
+  })).status, 403);
+  const page = await runtime.dispatchFetch(consoleUrl, { method: "POST", headers });
+  assert.equal(page.status, 200);
+  assert.match(page.headers.get("Content-Security-Policy"), /script-src 'nonce-/);
+  assert.equal(page.headers.get("Cache-Control"), "no-store");
+  const console = await runtime.dispatchFetch(consoleUrl, { headers });
+  assert.equal(console.status, 200);
+  assert.match((await console.json()).output, /Continue only if you started this login in Codex/);
+  const native = (await runtime.getDurableObjectNamespace("NATIVE_CODEX")).getByName(JSON.stringify([issuer, "owner"]));
+  await native.finishEnrollment(nativeAuth(1));
+  const deadline = Date.now() + 7000;
+  while ((await native.status()).health !== "connected" && Date.now() < deadline) await pause(35);
+  assert.equal((await native.status()).version, 1);
+  await native.makeMaintenanceDue();
+  while ((await native.status()).version < 2 && Date.now() < deadline) await pause(35);
+  const maintained = await native.status();
+  assert.equal(maintained.version, 2);
+  assert.equal(maintained.lastMaintenance.ok, true);
+  assert.ok(maintained.nextMaintenance > Date.now());
+  const status = await runtime.dispatchFetch(admin + "/v1/admin/status", { headers });
+  assert.doesNotMatch(await status.text(), /synthetic-refresh|synthetic-access|Native device prompt/);
 });
