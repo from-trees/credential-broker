@@ -15,12 +15,13 @@ interface Env extends NativeCodexBindings {
 type Role = "owner" | "credential_admin" | "operator" | "developer";
 let cached: { issuer: string; keys: ReturnType<typeof createRemoteJWKSet> } | undefined;
 
-function reply(body: BodyInit | null, status = 200, type = "text/plain; charset=utf-8") {
+function reply(body: BodyInit | null, status = 200, type = "text/plain; charset=utf-8", nonce?: string) {
   return new Response(body, {
     status, headers: {
       "Content-Type": type, "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
       "Referrer-Policy": "no-referrer", "X-Frame-Options": "DENY",
-      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'" +
+        (nonce ? " ; script-src 'nonce-" + nonce + "'; connect-src 'self'" : ""),
       "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
     },
   });
@@ -50,7 +51,7 @@ async function identify(request: Request, env: Env) {
   }
 }
 
-const html = `<!doctype html>
+function page(contents: string) { return `<!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Credential Broker</title>
 <style>
@@ -60,25 +61,88 @@ header{font-weight:700;border-bottom:1px solid #cbd1c7}
 main{padding-top:clamp(2rem,10vw,5rem)}h1{font-size:clamp(2rem,7vw,3.3rem);line-height:1.1;margin:0 0 1.5rem;letter-spacing:-.035em}
 section{background:#fff;border:1px solid #cbd1c7;border-radius:1rem;padding:clamp(1.25rem,4vw,2rem)}
 h2{font-size:1.25rem;margin:0}p{max-width:55ch;margin:.5rem 0 0}
+button{font:inherit;color:white;background:#1e4936;border:0;border-radius:.5rem;padding:.7rem 1rem;margin-top:1rem}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#eef1ea;padding:1rem;border-radius:.5rem}
 </style>
 <header>Credential Broker</header><main><h1>Connected accounts</h1><section>
-<h2>ChatGPT Business enrollment unavailable</h2>
-<p>Device authorization starts in a trusted native Codex runner. Browser enrollment is unavailable.</p>
-</section></main></html>`;
+<h2>Codex · ChatGPT Business</h2>
+${contents}
+</section></main></html>`; }
+
+
+const consolePath = "/v1/admin/native-console";
+const startForm = '<form method="post" action="' + consolePath +
+  '"><button>Run codex login --device-auth</button></form>';
+
+function consolePage() {
+  const nonce = crypto.randomUUID();
+  const script = `<script nonce="${nonce}">
+const output = document.getElementById("native-output");
+const statusLine = document.getElementById("console-status");
+async function poll() {
+  try {
+    const response = await fetch("/v1/admin/native-console", {cache:"no-store"});
+    if (!response.ok) throw new Error("status_unavailable");
+    const session = await response.json();
+    if (session.output !== undefined) output.textContent = session.output;
+    if (session.state === "running") statusLine.textContent = "Native Codex is running.";
+    if (session.state === "connected" || session.state === "failed" || session.state === "idle") {
+      output.textContent = "";
+      statusLine.textContent = session.state === "connected"
+        ? "Codex authorization saved." : "The native login ended. Return to Connected accounts to try again.";
+      return;
+    }
+  } catch {
+    statusLine.textContent = "Waiting for the console. Keep this page open to see the native Codex prompt.";
+  }
+  window.setTimeout(poll, 2000);
+}
+poll();
+</script>`;
+  return reply(page('<p>This is the output of the Codex process you started. Follow its instructions and warnings.</p>' +
+    '<p id="console-status" role="status">Starting the native Codex console…</p>' +
+    '<pre id="native-output" aria-label="Native Codex output"></pre>' +
+    '<p><a href="/">Connected accounts</a></p>' + script), 200, "text/html; charset=utf-8", nonce);
+}
 
 export default class Broker extends WorkerEntrypoint<Env> {
   async fetch(request: Request) {
     const url = new URL(request.url);
     if (url.protocol !== "https:" || url.host !== this.env.ADMIN_HOST) return reply("Not found", 404);
-    if (request.method !== "GET") return reply("Method not allowed", 405);
-    if (url.pathname !== "/" && url.pathname !== "/v1/admin/status") return reply("Not found", 404);
+    if (request.method !== "GET" && (request.method !== "POST" || url.pathname !== consolePath)) {
+      return reply("Method not allowed", 405);
+    }
+    if (url.pathname !== "/" && url.pathname !== "/v1/admin/status" && url.pathname !== consolePath) {
+      return reply("Not found", 404);
+    }
     const identity = await identify(request, this.env);
     if (!identity) return reply("Access denied", 403);
-    if (url.pathname === "/") return reply(html, 200, "text/html; charset=utf-8");
+    const credential = identity.role === "owner" ? nativeCredential(this.env, identity.subject) : undefined;
+    const enabled = this.env.NATIVE_CODEX_CONSOLE === "enabled" && !!credential;
     try {
+      if (url.pathname === consolePath) {
+        if (!enabled || !credential) return reply("Access denied", 403);
+        if (request.method === "POST") {
+          if (request.headers.get("Origin") !== url.origin) return reply("Access denied", 403);
+          const result = await credential.startConsole();
+          return result === "started" || result === "busy" ? consolePage() : reply("Enrollment is unavailable", 409);
+        }
+        const session = await credential.consoleStatus();
+        // Strip only ANSI display styling. Leave the native prompt text, including warnings, intact.
+        const output = "output" in session && typeof session.output === "string"
+          ? session.output.replace(/\x1b\[[0-9;]*m/g, "") : undefined;
+        return reply(JSON.stringify({ state: session.state, output }), 200, "application/json");
+      }
+      const native = await credential?.status();
+      if (url.pathname === "/") {
+        const description = !enabled ? "<p>The cloud Codex console is unavailable.</p>" :
+          native?.health === "connected" ? "<p>Codex authorization is saved.</p>" :
+          native?.health === "leased" ? "<p>A native operation is in progress.</p>" + startForm :
+          "<p>Start the native Codex console, then follow its phone approval instructions.</p>" + startForm;
+        return reply(page(description), 200, "text/html; charset=utf-8");
+      }
       const account = await this.env.CREDENTIALS.getByName(identity.namespace).status();
-      const native = await nativeCredential(this.env, identity.subject)?.status();
-      return reply(JSON.stringify({ enrollment: "unavailable", account, native }), 200, "application/json");
+      return reply(JSON.stringify({ enrollment: enabled ? "native_console" : "unavailable", account, native }), 200, "application/json");
     } catch {
       return reply("Status unavailable", 503);
     }

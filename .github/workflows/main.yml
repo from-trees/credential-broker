@@ -36,6 +36,7 @@ jobs:
       TF_VAR_broker_host: ${{ vars.BROKER_HOST }}
       TF_VAR_owner_email: ${{ secrets.BROKER_OWNER_EMAIL }}
       BROKER_ACCESS_ISSUER: ${{ vars.BROKER_ACCESS_ISSUER }}
+      BROKER_KEYRING: ${{ secrets.BROKER_KEYRING }}
       BROKER_ADMIN_ROLES: ${{ secrets.BROKER_ADMIN_ROLES }}
       TF_IN_AUTOMATION: 'true'
     steps:

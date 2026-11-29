@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 
 const {
   CI, GITHUB_ACTIONS, GITHUB_EVENT_NAME, GITHUB_REF, TF_VAR_broker_host: host,
-  BROKER_ACCESS_ISSUER: issuer, BROKER_ACCESS_AUDIENCE: audience, BROKER_ADMIN_ROLES: roles,
+  BROKER_ACCESS_ISSUER: issuer, BROKER_ACCESS_AUDIENCE: audience, BROKER_ADMIN_ROLES: roles, BROKER_KEYRING: keyring,
 } = process.env;
 
 if (CI !== "true" || GITHUB_ACTIONS !== "true" || GITHUB_EVENT_NAME !== "push" || GITHUB_REF !== "refs/heads/main") {
@@ -28,12 +28,35 @@ config.main = resolve(config.main);
 config.routes = [{ pattern: host, custom_domain: true }];
 config.vars = { ADMIN_HOST: host, ACCESS_ISSUER: issuer, ACCESS_AUDIENCE: audience };
 
+const workerSecrets = { ADMIN_ROLES: roles };
+if (keyring) {
+  const configKeyring = JSON.parse(keyring);
+  const active = configKeyring?.active;
+  const key = typeof active === "string" && Object.hasOwn(configKeyring.keys ?? {}, active)
+    ? configKeyring.keys[active] : null;
+  if (typeof key !== "string" || !/^[A-Za-z0-9+/]{43}=$/.test(key) || Buffer.from(key, "base64").length !== 32) {
+    throw new Error("The production broker keyring has no valid active key.");
+  }
+  const containers = spawnSync("pnpm", ["exec", "wrangler", "containers", "list"], {
+    stdio: "ignore", timeout: 30_000,
+  });
+  if (containers.status !== 0) throw new Error("The production token cannot access Cloudflare Containers.");
+  workerSecrets.KEYRING = keyring;
+  workerSecrets.NATIVE_CODEX_OWNER_SUBJECT = Object.keys(adminRoles)[0];
+  config.vars.NATIVE_CODEX_CONSOLE = "enabled";
+  config.containers = [{
+    class_name: "NativeCodexCredential", image: resolve("runtime/native-console/Dockerfile"),
+    image_build_context: resolve("runtime/native-console"),
+    instance_type: "basic", max_instances: 1, ssh: { enabled: false },
+  }];
+}
+
 const directory = mkdtempSync(join(tmpdir(), "credential-broker-release-"));
 try {
   const configPath = join(directory, "wrangler.json");
   const secretsPath = join(directory, "secrets.json");
   writeFileSync(configPath, JSON.stringify(config), { mode: 0o600 });
-  writeFileSync(secretsPath, JSON.stringify({ ADMIN_ROLES: roles }), { mode: 0o600 });
+  writeFileSync(secretsPath, JSON.stringify(workerSecrets), { mode: 0o600 });
   const deploy = spawnSync("pnpm", ["exec", "wrangler", "deploy", "--config", configPath,
     "--secrets-file", secretsPath, "--message", "Reviewed commit " + process.env.GITHUB_SHA,
   ], { encoding: "utf8", timeout: 180_000 });
