@@ -45,6 +45,10 @@ const { outputFiles: [worker] } = await build({
           await this.ctx.storage.put("native-codex", { ...record, nextMaintenance: Date.now() - 1 });
           await this.ctx.storage.setAlarm(Date.now() + 20);
         }
+        async pendingCredentialRequests() {
+          const record = await this.ctx.storage.get("native-codex");
+          return (record.waiters ?? []).map(({ id }) => id);
+        }
         async expire() {
           const record = await this.ctx.storage.get("native-codex");
           await this.ctx.storage.put("native-codex", { ...record, lease: { ...record.lease, expiresAt: 0 } });
@@ -276,6 +280,50 @@ test("native refresh survives a Worker restart and can be checked in only by the
     await runtime.dispose();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("concurrent credential requests wait in FIFO order for validated broker checkouts", async (t) => {
+  const runtime = start(false, "first", undefined, true);
+  t.after(() => runtime.dispose());
+  const account = (await runtime.getDurableObjectNamespace("NATIVE_CODEX")).getByName("queued-native");
+  assert.equal(await account.startConsole(), "started");
+  await account.finishEnrollment(nativeAuth(1));
+  assert.equal((await account.consoleStatus()).state, "connected");
+
+  const firstId = crypto.randomUUID();
+  const secondId = crypto.randomUUID();
+  const thirdId = crypto.randomUUID();
+  const first = await account.waitForCredential(firstId);
+  assert.equal(first.kind, "granted");
+  assert.equal(first.auth, nativeAuth(2));
+  assert.equal((await account.status()).lastMaintenance, undefined);
+  const replay = await account.waitForCredential(firstId);
+  assert.equal(replay.leaseId, first.leaseId);
+
+  const grants = [];
+  const next = async (id) => {
+    const lease = await account.waitForCredential(id);
+    grants.push(id);
+    return lease;
+  };
+  const second = next(secondId);
+  const deadline = Date.now() + 5000;
+  while (!(await account.pendingCredentialRequests()).length && Date.now() < deadline) await pause(15);
+  const third = next(thirdId);
+  while ((await account.pendingCredentialRequests()).length < 2 && Date.now() < deadline) await pause(15);
+  assert.deepEqual(Array.from(await account.pendingCredentialRequests()), [secondId, thirdId]);
+  assert.deepEqual(grants, []);
+  assert.equal(await account.checkin(first.leaseId, first.auth), true);
+
+  const secondLease = await second;
+  assert.equal(secondLease.kind, "granted");
+  assert.deepEqual(grants, [secondId]);
+  assert.equal(await account.checkin(secondLease.leaseId, secondLease.auth), true);
+
+  const thirdLease = await third;
+  assert.equal(thirdLease.kind, "granted");
+  assert.deepEqual(grants, [secondId, thirdId]);
+  assert.equal(await account.checkin(thirdLease.leaseId, thirdLease.auth), true);
 });
 
 test("the owner can start the native console and alarms save enrollment and maintain its session", async (t) => {

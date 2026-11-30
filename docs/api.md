@@ -13,4 +13,6 @@ The private Cloudflare service binding and the external HTTPS machine API will r
 
 ## Trusted native Codex runner
 
-An explicitly configured internal \`NativeCodexRunner\` binding supports \`checkout(mode)\`, \`checkin(leaseId, auth)\`, and \`cancelEnrollment(leaseId)\`. It gives a single trusted supervisor exclusive custody of the native CLI cache until check-in. The currently deployed Worker has no consuming runner binding. General application grants and external callers cannot use this API. See [native Codex authentication](codex.md).
+The private `NativeCodexRunner` binding exposes `waitForCredential(requestId)` and `checkin(leaseId, auth)`. Pass a stable task UUID as the request ID. The first call waits in the broker's durable FIFO until any prior lease ends and the broker's native Codex validation succeeds. The broker saves cache updates from that validation before issuing the file. A transport interruption can resume with the same request ID while the queue entry is still active. Credential contention does not produce a busy result or require repeated checkout attempts.
+
+Only an enrolled private runtime supervisor receives this binding. After the native CLI stops, it returns the full sign-in cache on check-in. The broker checks the lease, native cache format and enrolled account, saves any rotation, and releases the next waiter. If the outcome is ambiguous, the broker fails closed at lease expiry. Unattended queue entries expire after two minutes without contact. Neither browser routes nor external applications expose this interface.

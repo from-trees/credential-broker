@@ -17,10 +17,15 @@ interface NativeState {
   lastMaintenance?: { at: number; ok: boolean };
   cache?: Envelope;
   enrollmentFailure?: EnrollmentFailure;
-  lease?: { id: string; expiresAt: number; mode: Mode; managed?: boolean };
+  lease?: { id: string; expiresAt: number; mode: Mode; managed?: boolean; requestId?: string; validationFor?: string };
+  waiters?: { id: string; lastSeen: number }[];
+  validation?: { requestId: string; ok: boolean; at: number };
   lastCommit?: { leaseId: string; digest: string };
 }
 const MAX_CACHE_BYTES = 64 * 1024;
+const WAIT_HEARTBEAT_MS = 15_000;
+const WAIT_ABANDONED_MS = 120_000;
+const VALIDATION_FRESH_MS = 60_000;
 
 function cacheIdentity(raw: string) {
   if (typeof raw !== "string" || raw.length > MAX_CACHE_BYTES ||
@@ -83,7 +88,7 @@ export class NativeCodexCredential extends DurableObject<NativeEnvironment> {
     return expired;
   }
 
-  async #checkout(mode: Mode, managed = false) {
+  async #checkout(mode: Mode, managed = false, requestId?: string, validationFor?: string) {
     if (mode !== "enroll" && mode !== "run") throw new Error("invalid_native_operation");
     const state = await this.#read();
     if (state.lease) return { kind: "busy" } as const;
@@ -91,12 +96,62 @@ export class NativeCodexCredential extends DurableObject<NativeEnvironment> {
     if (mode === "enroll" && state.cache) return { kind: "already_enrolled" } as const;
     const keys = await keyring<string>(this.env);
     const auth = state.cache ? await keys.open(this.ctx.id.toString(), state.version, state.cache) : null;
-    const lease = { id: crypto.randomUUID(), mode, managed, expiresAt: Date.now() + this.leaseDuration() };
-    await this.#store({ ...state, lease, enrollmentFailure: undefined });
+    const lease = { id: crypto.randomUUID(), mode, managed, requestId, validationFor, expiresAt: Date.now() + this.leaseDuration() };
+    await this.#store({
+      ...state, lease, enrollmentFailure: undefined, validation: undefined,
+      waiters: requestId ? state.waiters?.filter((waiter) => waiter.id !== requestId) : state.waiters,
+    });
     return { kind: "granted", leaseId: lease.id, expiresAt: lease.expiresAt, auth } as const;
   }
 
   async checkout(mode: Mode) { return this.#exclusive(() => this.#checkout(mode)); }
+
+  async waitForCredential(requestId: string) {
+    if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(requestId)) {
+      throw new Error("invalid_credential_request");
+    }
+    while (true) {
+      const result = await this.#exclusive(async () => {
+        const state = await this.#read();
+        const now = Date.now();
+        const waiters = (state.waiters ?? []).filter((entry) => now - entry.lastSeen < WAIT_ABANDONED_MS);
+        const index = waiters.findIndex((entry) => entry.id === requestId);
+        if (state.lease?.requestId === requestId && state.cache) {
+          // Resume the same grant after an ambiguous service-binding response.
+          const keys = await keyring<string>(this.env);
+          const auth = await keys.open(this.ctx.id.toString(), state.version, state.cache);
+          return { kind: "granted", leaseId: state.lease.id, expiresAt: state.lease.expiresAt, auth } as const;
+        }
+        if (!state.cache || this.env.NATIVE_CODEX_CONSOLE !== "enabled") {
+          if (index >= 0) await this.#store({ ...state, waiters: waiters.filter((entry) => entry.id !== requestId) });
+          return { kind: "reauthorize" } as const;
+        }
+        if (index < 0) waiters.push({ id: requestId, lastSeen: now });
+        else if (now - waiters[index]!.lastSeen >= WAIT_HEARTBEAT_MS) waiters[index] = { id: requestId, lastSeen: now };
+        if (waiters.length !== state.waiters?.length ||
+            waiters.some((entry, position) => entry.lastSeen !== state.waiters?.[position]?.lastSeen)) {
+          await this.ctx.storage.put("native-codex", { ...state, waiters });
+        }
+        if (state.lease || waiters[0]?.id !== requestId) return { kind: "waiting" } as const;
+
+        const validation = state.validation;
+        if (validation && validation.requestId === requestId && now - validation.at < VALIDATION_FRESH_MS) {
+          if (validation.ok) return this.#checkout("run", false, requestId);
+          await this.#store({ ...state, waiters: waiters.slice(1) });
+          return { kind: "validation_failed" } as const;
+        }
+        try {
+          await this.#startManaged("run", requestId);
+        } catch {
+          // An uncertain validation may have rotated the token. The persisted
+          // operation and its alarm own recovery, so never issue the old cache.
+        }
+        return { kind: "waiting" } as const;
+      });
+      if (result.kind !== "waiting") return result;
+      await scheduler.wait(500);
+    }
+  }
 
   async #checkin(leaseId: string, auth: string, maintenanceOk?: boolean) {
     const state = await this.#read();
@@ -117,8 +172,13 @@ export class NativeCodexCredential extends DurableObject<NativeEnvironment> {
         ? savedAt + 30 * 60_000
         : Math.max(savedAt + 60_000, typeof expiry === "number" ? expiry * 1000 - 4 * 60_000 : savedAt + 24 * 60 * 60_000))
       : undefined;
-    const lastMaintenance = maintenanceOk === undefined ? state.lastMaintenance : { at: savedAt, ok: maintenanceOk };
-    await this.#store({ version, identity, savedAt, cache, lastMaintenance, nextMaintenance, lastCommit: { leaseId, digest: hash } });
+    const lastMaintenance = maintenanceOk === undefined || state.lease?.validationFor
+      ? state.lastMaintenance : { at: savedAt, ok: maintenanceOk };
+    const validation = state.lease?.validationFor
+      ? { requestId: state.lease.validationFor, at: savedAt, ok: maintenanceOk === true &&
+          (typeof expiry !== "number" || expiry * 1000 > savedAt) }
+      : undefined;
+    await this.#store({ waiters: state.waiters, validation, version, identity, savedAt, cache, lastMaintenance, nextMaintenance, lastCommit: { leaseId, digest: hash } });
     return true;
   }
 
@@ -184,8 +244,8 @@ export class NativeCodexCredential extends DurableObject<NativeEnvironment> {
     if (this.ctx.container?.running) await this.ctx.container.destroy();
   }
 
-  async #startManaged(mode: Mode) {
-    const lease = await this.#checkout(mode, true);
+  async #startManaged(mode: Mode, validationFor?: string) {
+    const lease = await this.#checkout(mode, true, undefined, validationFor);
     if (lease.kind !== "granted") return lease.kind;
     const response = await this.nativeRunner(lease.leaseId, {
       method: "POST", body: JSON.stringify({ mode: mode === "enroll" ? "enroll" : "maintain", auth: lease.auth }),
@@ -292,7 +352,7 @@ export class NativeCodexRunner extends WorkerEntrypoint<NativeCodexBindings> {
     return credential;
   }
 
-  async checkout(mode: Mode) { return this.#credential().checkout(mode); }
+  async waitForCredential(requestId: string) { return this.#credential().waitForCredential(requestId); }
   async checkin(leaseId: string, auth: string) { return this.#credential().checkin(leaseId, auth); }
   async cancelEnrollment(leaseId: string) { return this.#credential().cancelEnrollment(leaseId); }
 }
