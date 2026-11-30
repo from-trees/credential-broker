@@ -4,6 +4,11 @@ import { keyring, type Envelope, type KeyBindings } from "./crypto";
 
 type Mode = "enroll" | "run";
 interface NativeEnvironment extends KeyBindings { NATIVE_CODEX_CONSOLE?: string; }
+const enrollmentFailures = [
+  "device_login_disabled", "timed_out", "provider_rejected", "connection_failed", "login_failed", "runner_unavailable",
+] as const;
+type EnrollmentFailure = typeof enrollmentFailures[number];
+
 interface NativeState {
   version: number;
   identity?: string;
@@ -11,6 +16,7 @@ interface NativeState {
   nextMaintenance?: number;
   lastMaintenance?: { at: number; ok: boolean };
   cache?: Envelope;
+  enrollmentFailure?: EnrollmentFailure;
   lease?: { id: string; expiresAt: number; mode: Mode; managed?: boolean };
   lastCommit?: { leaseId: string; digest: string };
 }
@@ -68,7 +74,10 @@ export class NativeCodexCredential extends DurableObject<NativeEnvironment> {
     if (!state.lease || state.lease.expiresAt > Date.now()) return state;
     // The runner may have rotated the refresh token before it was lost. Never
     // give its pre-checkout copy to another runner on an ambiguous outcome.
-    const expired = { ...state, lease: undefined, cache: undefined, nextMaintenance: undefined };
+    const expired: NativeState = {
+      ...state, lease: undefined, cache: undefined, nextMaintenance: undefined,
+      enrollmentFailure: state.lease.managed && state.lease.mode === "enroll" ? "timed_out" : undefined,
+    };
     await this.#store(expired);
     if (state.lease.managed) await this.stopNativeRunner().catch(() => undefined);
     return expired;
@@ -83,7 +92,7 @@ export class NativeCodexCredential extends DurableObject<NativeEnvironment> {
     const keys = await keyring<string>(this.env);
     const auth = state.cache ? await keys.open(this.ctx.id.toString(), state.version, state.cache) : null;
     const lease = { id: crypto.randomUUID(), mode, managed, expiresAt: Date.now() + this.leaseDuration() };
-    await this.#store({ ...state, lease });
+    await this.#store({ ...state, lease, enrollmentFailure: undefined });
     return { kind: "granted", leaseId: lease.id, expiresAt: lease.expiresAt, auth } as const;
   }
 
@@ -171,7 +180,15 @@ export class NativeCodexCredential extends DurableObject<NativeEnvironment> {
   async startConsole() {
     return this.#exclusive(async () => {
       if (this.env.NATIVE_CODEX_CONSOLE !== "enabled") return "unavailable";
-      return this.#startManaged("enroll");
+      try {
+        return await this.#startManaged("enroll");
+      } catch (error) {
+        const state = await this.#read();
+        if (!state.lease?.managed || state.lease.mode !== "enroll") throw error;
+        await this.#store({ ...state, lease: undefined, enrollmentFailure: "runner_unavailable" });
+        await this.stopNativeRunner().catch(() => undefined);
+        return "failed";
+      }
     });
   }
 
@@ -180,7 +197,7 @@ export class NativeCodexCredential extends DurableObject<NativeEnvironment> {
     if (!lease?.managed) return { state: "idle" } as const;
     const response = await this.nativeRunner(lease.id);
     if (!response.ok) return { state: "starting" } as const;
-    const payload = await response.json<{ state: string; output?: string; auth?: string; ok?: boolean }>();
+    const payload = await response.json<{ state: string; output?: string; auth?: string; ok?: boolean; reason?: EnrollmentFailure }>();
     if (payload.state === "running") {
       return { state: "running", output: lease.mode === "enroll" ? payload.output : undefined } as const;
     }
@@ -189,19 +206,23 @@ export class NativeCodexCredential extends DurableObject<NativeEnvironment> {
       await this.stopNativeRunner().catch(() => undefined);
       return { state: saved ? "connected" : "failed" } as const;
     }
+    const enrollmentFailure = lease.mode === "enroll"
+      ? (payload.reason && enrollmentFailures.includes(payload.reason) ? payload.reason : "login_failed")
+      : undefined;
     // A lost maintenance process may already have rotated the refresh token.
     await this.#store({
-      ...state, lease: undefined, nextMaintenance: undefined,
+      ...state, lease: undefined, nextMaintenance: undefined, enrollmentFailure,
       cache: lease.mode === "run" ? undefined : state.cache,
     });
     await this.stopNativeRunner().catch(() => undefined);
-    return { state: "failed" } as const;
+    return { state: "failed", reason: enrollmentFailure } as const;
   }
 
   async consoleStatus() {
     return this.#exclusive(async () => {
       const state = await this.#read();
       if (state.lease?.mode !== "enroll" || !state.lease.managed) {
+        if (state.enrollmentFailure) return { state: "failed", reason: state.enrollmentFailure } as const;
         return { state: state.cache ? "connected" : "idle" } as const;
       }
       return this.#pollManaged(state).catch(() => ({ state: "starting" } as const));

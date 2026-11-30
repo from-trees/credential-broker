@@ -26,12 +26,18 @@ const { outputFiles: [worker] } = await build({
           if (operation.mode === "maintain") return Response.json({
             state: "finished", ok: true, auth: operation.auth.replaceAll("-1", "-2"),
           });
+          if (await this.ctx.storage.get("fixture-enrollment-failed")) {
+            return Response.json({ state: "failed", reason: "connection_failed", output: "private native diagnostic" });
+          }
           const complete = await this.ctx.storage.get("fixture-auth");
           return Response.json(complete ? { state: "finished", ok: true, auth: complete } : {
             state: "running", output: "Native device prompt. Continue only if you started this login in Codex.",
           });
         }
         async stopNativeRunner() { await this.ctx.storage.delete("fixture-runner"); }
+        async failEnrollment(enabled) {
+          await this.ctx.storage.put("fixture-enrollment-failed", enabled);
+        }
         finishEnrollment(auth) { return this.ctx.storage.put("fixture-auth", auth); }
         async makeMaintenanceDue() {
           const record = await this.ctx.storage.get("native-codex");
@@ -304,6 +310,15 @@ test("the owner can start the native console and alarms save enrollment and main
   assert.equal(console.status, 200);
   assert.match((await console.json()).output, /Continue only if you started this login in Codex/);
   const native = (await runtime.getDurableObjectNamespace("NATIVE_CODEX")).getByName(JSON.stringify([issuer, "owner"]));
+  await native.failEnrollment(true);
+  for (let poll = 0; poll < 2; poll++) {
+    const response = await runtime.dispatchFetch(consoleUrl, { headers });
+    assert.deepEqual(await response.json(), { state: "failed", reason: "connection_failed" });
+  }
+  await native.failEnrollment(false);
+  assert.equal((await runtime.dispatchFetch(consoleUrl, { method: "POST", headers })).status, 200);
+  const retry = await runtime.dispatchFetch(consoleUrl, { headers });
+  assert.equal((await retry.json()).state, "running");
   await native.finishEnrollment(nativeAuth(1));
   const deadline = Date.now() + 7000;
   while ((await native.status()).health !== "connected" && Date.now() < deadline) await pause(35);
