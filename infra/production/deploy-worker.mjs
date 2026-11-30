@@ -29,6 +29,29 @@ config.routes = [{ pattern: host, custom_domain: true }];
 config.vars = { ADMIN_HOST: host, ACCESS_ISSUER: issuer, ACCESS_AUDIENCE: audience };
 
 const workerSecrets = { ADMIN_ROLES: roles };
+// Production namespaces and application policy are supplied by the protected
+// deployment environment. Keep them out of the public Wrangler configuration.
+const artifactBindings = process.env.BROKER_ARTIFACTS_BINDINGS;
+const artifactPolicies = process.env.BROKER_ARTIFACTS_POLICIES;
+if (artifactBindings || artifactPolicies) {
+  if (!artifactBindings || !artifactPolicies) throw new Error("Incomplete Artifacts deployment inputs.");
+  let bindings, policies;
+  try {
+    bindings = JSON.parse(artifactBindings);
+    policies = JSON.parse(artifactPolicies);
+  } catch {
+    throw new Error("Invalid Artifacts deployment inputs.");
+  }
+  if (!bindings || Array.isArray(bindings) || !Object.keys(bindings).length ||
+      !Object.entries(bindings).every(([name, namespace]) =>
+        /^ARTIFACTS_REPOS_[A-Z0-9_]+$/.test(name) && typeof namespace === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(namespace)) ||
+      !policies || Array.isArray(policies) || !Object.keys(policies).length) {
+    throw new Error("Invalid Artifacts deployment inputs.");
+  }
+  config.artifacts = Object.entries(bindings).map(([binding, namespace]) => ({ binding, namespace }));
+  workerSecrets.ARTIFACTS_POLICIES = artifactPolicies;
+}
+
 if (keyring) {
   const sessionLimit = Number(process.env.BROKER_CODEX_SESSION_LIMIT || "3");
   if (!Number.isSafeInteger(sessionLimit) || sessionLimit < 1 || sessionLimit > 16) {
