@@ -11,6 +11,8 @@ The status response may include provider, account label, health, authorized appl
 
 The private Cloudflare service binding and the external HTTPS machine API will resolve callers to broker application identities and use the same credential-level authorization rules. The broker will verify external workload identities directly over HTTPS. API routes and provider-specific response formats will be defined when the first application integration lands. Neither application interface is enabled in the foundation. See [application access](architecture.md#application-access).
 
-## Trusted native Codex runner
+## Native Codex credentials
 
-An explicitly configured internal \`NativeCodexRunner\` binding supports \`checkout(mode)\`, \`checkin(leaseId, auth)\`, and \`cancelEnrollment(leaseId)\`. It gives a single trusted supervisor exclusive custody of the native CLI cache until check-in. The currently deployed Worker has no consuming runner binding. General application grants and external callers cannot use this API. See [native Codex authentication](codex.md).
+The broker runs enrollment and maintenance internally. Its administrative API reports health and versions without releasing the saved native cache. A consuming application cannot borrow the sign-in file or return replacements.
+
+Before issuing a future supported task credential, the broker should check its expiry, verify the session when needed, and persist any rotation itself. For a broker-backed Métis integration, the runner should send a credential-change notification with the run ID and credential version it observed. Authenticate the sender and deduplicate retries. The event contains no tokens or cache contents. A missed event must not affect renewal, and data from the independent fallback must never be applied to the broker credential.

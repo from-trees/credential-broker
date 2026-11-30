@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
@@ -7,7 +7,6 @@ import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import { build } from "esbuild";
 import { convertV4MiniflareOptions, Miniflare } from "miniflare";
-import { withNativeCodexCache } from "../runtime/native-auth.mjs";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 
 const { outputFiles: [worker] } = await build({
@@ -44,10 +43,6 @@ const { outputFiles: [worker] } = await build({
           const record = await this.ctx.storage.get("native-codex");
           await this.ctx.storage.put("native-codex", { ...record, nextMaintenance: Date.now() - 1 });
           await this.ctx.storage.setAlarm(Date.now() + 20);
-        }
-        async expire() {
-          const record = await this.ctx.storage.get("native-codex");
-          await this.ctx.storage.put("native-codex", { ...record, lease: { ...record.lease, expiresAt: 0 } });
         }
       }
       import { Credential } from "./src/credential";
@@ -230,48 +225,34 @@ function nativeAuth(version, subject = "synthetic-user") {
   } });
 }
 
-test("native refresh survives a Worker restart and can be checked in only by the lease holder", async () => {
+test("the broker retains native credential custody across a Worker restart", async () => {
   const dir = await mkdtemp(join(tmpdir(), "broker-native-state-"));
-  let runtime = start(dir);
+  let runtime = start(dir, "first", undefined, true);
   try {
     async function native() {
-      return (await runtime.getDurableObjectNamespace("NATIVE_CODEX")).getByName("trusted-native-runner");
+      return (await runtime.getDurableObjectNamespace("NATIVE_CODEX")).getByName("broker-owned-native");
     }
     let account = await native();
-    assert.equal((await account.checkout("run")).kind, "reauthorize");
-    assert.equal((await withNativeCodexCache(account, "enroll", async () => 1)).kind, "login_failed");
-    const enrolled = await withNativeCodexCache(account, "enroll", async ({ home, env }) => {
-      assert.equal(env.OPENAI_API_KEY, undefined);
-      await writeFile(join(home, "auth.json"), nativeAuth(1), { mode: 0o600 });
-      return 0;
-    });
-    assert.equal(enrolled.kind, "saved");
-    const checkouts = await Promise.all(Array.from({ length: 6 }, () => account.checkout("run")));
-    const active = checkouts.filter((item) => item.kind === "granted");
-    assert.equal(active.length, 1);
-    const lease = active[0];
-    assert.equal(await account.checkin("unrelated-lease", nativeAuth(2)), false);
-    await assert.rejects(account.checkin(lease.leaseId, nativeAuth(2, "other-user")), /native_account_changed/);
-    await assert.rejects(account.checkin(lease.leaseId, '{"auth_mode":"apikey"}'), /invalid_native_cache/);
-    assert.equal(await account.checkin(lease.leaseId, nativeAuth(2)), true);
-    assert.equal(await account.checkin(lease.leaseId, nativeAuth(2)), true);
-    assert.equal(await account.checkin(lease.leaseId, nativeAuth(3)), false);
+    const starts = await Promise.all(Array.from({ length: 6 }, () => account.startConsole()));
+    assert.equal(starts.filter((status) => status === "started").length, 1);
+    assert.equal(starts.filter((status) => status === "busy").length, 5);
+    await account.finishEnrollment(nativeAuth(1));
+    assert.equal((await account.consoleStatus()).state, "connected");
+    assert.equal((await account.status()).version, 1);
     await runtime.dispose();
-    runtime = start(dir, "second");
+    runtime = start(dir, "second", undefined, true);
     account = await native();
-    const completed = await withNativeCodexCache(account, "run", async ({ home }) => {
-      const file = join(home, "auth.json");
-      assert.equal(await readFile(file, "utf8"), nativeAuth(2));
-      await writeFile(file, nativeAuth(3));
-      return { status: "task_failed" };
-    });
-    assert.equal(completed.kind, "saved");
-    assert.equal(completed.result.status, "task_failed");
-    assert.equal((await account.status()).version, 3);
-    assert.equal((await account.checkout("run")).auth, nativeAuth(3));
-    await account.expire();
-    assert.equal((await account.status()).health, "reauthorize");
-    assert.equal((await account.checkout("run")).kind, "reauthorize");
+    assert.equal((await account.status()).health, "connected");
+    assert.equal(await account.startConsole(), "already_enrolled");
+    await account.makeMaintenanceDue();
+    const deadline = Date.now() + 7000;
+    while ((await account.status()).version < 2 && Date.now() < deadline) await pause(35);
+    const status = await account.status();
+    assert.equal(status.version, 2);
+    assert.equal(status.lastMaintenance.ok, true);
+    assert.doesNotMatch(JSON.stringify(status), /synthetic-(access|refresh)/);
+    await assert.rejects(async () => await account.checkout("run"), /checkout/);
+    await assert.rejects(async () => await account.checkin("unrelated", nativeAuth(2)), /checkin/);
   } finally {
     await runtime.dispose();
     await rm(dir, { recursive: true, force: true });

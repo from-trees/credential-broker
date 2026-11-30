@@ -1,4 +1,4 @@
-import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
+import { DurableObject } from "cloudflare:workers";
 import { decodeJwt } from "jose";
 import { keyring, type Envelope, type KeyBindings } from "./crypto";
 
@@ -83,20 +83,17 @@ export class NativeCodexCredential extends DurableObject<NativeEnvironment> {
     return expired;
   }
 
-  async #checkout(mode: Mode, managed = false) {
-    if (mode !== "enroll" && mode !== "run") throw new Error("invalid_native_operation");
+  async #checkout(mode: Mode) {
     const state = await this.#read();
     if (state.lease) return { kind: "busy" } as const;
     if (mode === "run" && !state.cache) return { kind: "reauthorize" } as const;
     if (mode === "enroll" && state.cache) return { kind: "already_enrolled" } as const;
     const keys = await keyring<string>(this.env);
     const auth = state.cache ? await keys.open(this.ctx.id.toString(), state.version, state.cache) : null;
-    const lease = { id: crypto.randomUUID(), mode, managed, expiresAt: Date.now() + this.leaseDuration() };
+    const lease = { id: crypto.randomUUID(), mode, managed: true, expiresAt: Date.now() + this.leaseDuration() };
     await this.#store({ ...state, lease, enrollmentFailure: undefined });
     return { kind: "granted", leaseId: lease.id, expiresAt: lease.expiresAt, auth } as const;
   }
-
-  async checkout(mode: Mode) { return this.#exclusive(() => this.#checkout(mode)); }
 
   async #checkin(leaseId: string, auth: string, maintenanceOk?: boolean) {
     const state = await this.#read();
@@ -120,17 +117,6 @@ export class NativeCodexCredential extends DurableObject<NativeEnvironment> {
     const lastMaintenance = maintenanceOk === undefined ? state.lastMaintenance : { at: savedAt, ok: maintenanceOk };
     await this.#store({ version, identity, savedAt, cache, lastMaintenance, nextMaintenance, lastCommit: { leaseId, digest: hash } });
     return true;
-  }
-
-  async checkin(leaseId: string, auth: string) { return this.#exclusive(() => this.#checkin(leaseId, auth)); }
-
-  async cancelEnrollment(leaseId: string) {
-    return this.#exclusive(async () => {
-      const state = await this.#read();
-      if (state.lease?.id !== leaseId || state.lease.mode !== "enroll") return false;
-      await this.#store({ ...state, lease: undefined });
-      return true;
-    });
   }
 
   async status() {
@@ -185,7 +171,7 @@ export class NativeCodexCredential extends DurableObject<NativeEnvironment> {
   }
 
   async #startManaged(mode: Mode) {
-    const lease = await this.#checkout(mode, true);
+    const lease = await this.#checkout(mode);
     if (lease.kind !== "granted") return lease.kind;
     const response = await this.nativeRunner(lease.leaseId, {
       method: "POST", body: JSON.stringify({ mode: mode === "enroll" ? "enroll" : "maintain", auth: lease.auth }),
@@ -281,18 +267,4 @@ export interface NativeCodexBindings {
 export function nativeCredential(env: NativeCodexBindings, subject: string) {
   if (!subject || subject !== env.NATIVE_CODEX_OWNER_SUBJECT || !env.ACCESS_ISSUER) return undefined;
   return env.NATIVE_CODEX?.getByName(JSON.stringify([env.ACCESS_ISSUER, subject]));
-}
-
-// This RPC entry point is an explicit capability for the one trusted native
-// runner. Only its supervisor should receive the service binding.
-export class NativeCodexRunner extends WorkerEntrypoint<NativeCodexBindings> {
-  #credential() {
-    const credential = nativeCredential(this.env, this.env.NATIVE_CODEX_OWNER_SUBJECT ?? "");
-    if (!credential) throw new Error("native_codex_runner_unconfigured");
-    return credential;
-  }
-
-  async checkout(mode: Mode) { return this.#credential().checkout(mode); }
-  async checkin(leaseId: string, auth: string) { return this.#credential().checkin(leaseId, auth); }
-  async cancelEnrollment(leaseId: string) { return this.#credential().cancelEnrollment(leaseId); }
 }

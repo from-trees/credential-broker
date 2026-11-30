@@ -4,7 +4,7 @@ import { Credential } from "./credential";
 import { nativeCredential, type NativeCodexBindings } from "./native-codex";
 
 export { Credential };
-export { NativeCodexCredential, NativeCodexRunner } from "./native-codex";
+export { NativeCodexCredential } from "./native-codex";
 interface Env extends NativeCodexBindings {
   CREDENTIALS: DurableObjectNamespace<Credential>;
   ADMIN_HOST?: string;
