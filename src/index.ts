@@ -65,6 +65,9 @@ main{padding-top:clamp(2rem,10vw,5rem)}h1{font-size:clamp(2rem,7vw,3.3rem);line-
 section{background:#fff;border:1px solid #cbd1c7;border-radius:1rem;padding:clamp(1.25rem,4vw,2rem)}
 h2{font-size:1.25rem;margin:0}p{max-width:55ch;margin:.5rem 0 0}
 button{font:inherit;color:white;background:#1e4936;border:0;border-radius:.5rem;padding:.7rem 1rem;margin-top:1rem}
+#native-output{-webkit-user-select:text;user-select:text}
+#device-actions button{margin:0 .6rem 0 0}
+#device-actions a{display:inline-block;padding:.7rem 0}
 pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#eef1ea;padding:1rem;border-radius:.5rem}
 </style>
 <header>Credential Broker</header><main><h1>Connected accounts</h1><section>
@@ -77,11 +80,38 @@ const consolePath = "/v1/admin/native-console";
 const startForm = '<form method="post" action="' + consolePath +
   '"><button>Run codex login --device-auth</button></form>';
 
+const deviceApprovalUrl = "https://auth.openai.com/codex/device";
+// Match the pinned CLI's code line only when its original warning is present.
+const devicePromptCode = /^2\. Enter this one-time code \(expires in 15 minutes\)\r?\n[ \t]+([A-Z0-9]+-[A-Z0-9]+)\r?\n\r?\nContinue only if you started this login in Codex\. If a website or another person gave you this code, cancel\.$/m;
+
 function consolePage() {
   const nonce = crypto.randomUUID();
   const script = `<script nonce="${nonce}">
 const output = document.getElementById("native-output");
 const statusLine = document.getElementById("console-status");
+const actions = document.getElementById("device-actions");
+const copy = document.getElementById("copy-code");
+const copyStatus = document.getElementById("copy-status");
+const approvalUrl = ${JSON.stringify(deviceApprovalUrl)};
+let deviceCode;
+copy.addEventListener("click", async () => {
+  const code = deviceCode;
+  if (!code) return;
+  try {
+    await navigator.clipboard.writeText(code);
+    if (deviceCode === code) copyStatus.textContent = "Code copied.";
+  } catch {
+    if (deviceCode === code) copyStatus.textContent = "Touch and hold the code in the console to copy it.";
+  }
+});
+function showPrompt(text) {
+  if (output.textContent !== text) output.textContent = text;
+  const match = text.split(/\\r?\\n/).some(line => line.trim() === approvalUrl)
+    ? text.match(${devicePromptCode}) : null;
+  if (deviceCode !== match?.[1]) copyStatus.textContent = "";
+  deviceCode = match?.[1];
+  actions.hidden = !deviceCode;
+}
 const failures = {
   device_login_disabled: "Codex reported that device-code sign-in is unavailable. Check the device-code setting in your ChatGPT Business workspace.",
   timed_out: "The device-code login expired.",
@@ -94,16 +124,16 @@ async function poll() {
     const response = await fetch("/v1/admin/native-console", {cache:"no-store"});
     if (!response.ok) throw new Error("status_unavailable");
     const session = await response.json();
-    if (session.output !== undefined) output.textContent = session.output;
+    showPrompt(session.state === "running" ? (session.output ?? "") : "");
     if (session.state === "running") statusLine.textContent = "Native Codex is running.";
     if (session.state === "connected" || session.state === "failed" || session.state === "idle") {
-      output.textContent = "";
       statusLine.textContent = session.state === "connected"
         ? "Codex authorization saved."
         : (failures[session.reason] ?? "The native login ended.") + " Return to Connected accounts to try again.";
       return;
     }
   } catch {
+    showPrompt("");
     statusLine.textContent = "Waiting for the console. Keep this page open to see the native Codex prompt.";
   }
   window.setTimeout(poll, 2000);
@@ -113,6 +143,9 @@ poll();
   return reply(page('<p>This is the output of the Codex process you started. Follow its instructions and warnings.</p>' +
     '<p id="console-status" role="status">Starting the native Codex console…</p>' +
     '<pre id="native-output" aria-label="Native Codex output"></pre>' +
+    '<div id="device-actions" hidden><button id="copy-code" type="button">Copy code</button>' +
+    '<a href="' + deviceApprovalUrl + '" target="_blank" rel="noopener noreferrer">Open OpenAI sign-in</a>' +
+    '<p id="copy-status" role="status"></p></div>' +
     '<p><a href="/">Connected accounts</a></p>' + script), 200, "text/html; charset=utf-8", { nonce });
 }
 
