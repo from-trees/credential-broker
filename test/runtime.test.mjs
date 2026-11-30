@@ -284,9 +284,18 @@ test("the owner can start the native console and alarms save enrollment and main
   const consoleUrl = admin + "/v1/admin/native-console";
   const headers = { "Cf-Access-Jwt-Assertion": ownerAssertion, Origin: admin };
   assert.equal((await runtime.dispatchFetch(consoleUrl, { method: "POST" })).status, 403);
-  assert.equal((await runtime.dispatchFetch(consoleUrl, {
-    method: "POST", headers: { ...headers, Origin: "https://other.example" },
-  })).status, 403);
+  const accounts = await runtime.dispatchFetch(admin + "/", { headers });
+  assert.equal(accounts.status, 200);
+  assert.match(await accounts.text(), /<form method="post" action="\/v1\/admin\/native-console">/);
+  assert.equal(accounts.headers.get("Referrer-Policy"), "same-origin");
+  for (const origin of [undefined, "null", "https://other.example"]) {
+    const requestHeaders = new Headers(headers);
+    if (origin === undefined) requestHeaders.delete("Origin");
+    else requestHeaders.set("Origin", origin);
+    assert.equal((await runtime.dispatchFetch(consoleUrl, {
+      method: "POST", headers: requestHeaders,
+    })).status, 403);
+  }
   const page = await runtime.dispatchFetch(consoleUrl, { method: "POST", headers });
   assert.equal(page.status, 200);
   assert.match(page.headers.get("Content-Security-Policy"), /script-src 'nonce-/);

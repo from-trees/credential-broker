@@ -15,11 +15,14 @@ interface Env extends NativeCodexBindings {
 type Role = "owner" | "credential_admin" | "operator" | "developer";
 let cached: { issuer: string; keys: ReturnType<typeof createRemoteJWKSet> } | undefined;
 
-function reply(body: BodyInit | null, status = 200, type = "text/plain; charset=utf-8", nonce?: string) {
+function reply(
+  body: BodyInit | null, status = 200, type = "text/plain; charset=utf-8",
+  { nonce, referrerPolicy = "no-referrer" }: { nonce?: string; referrerPolicy?: "no-referrer" | "same-origin" } = {},
+) {
   return new Response(body, {
     status, headers: {
       "Content-Type": type, "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
-      "Referrer-Policy": "no-referrer", "X-Frame-Options": "DENY",
+      "Referrer-Policy": referrerPolicy, "X-Frame-Options": "DENY",
       "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'" +
         (nonce ? " ; script-src 'nonce-" + nonce + "'; connect-src 'self'" : ""),
       "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
@@ -102,7 +105,7 @@ poll();
   return reply(page('<p>This is the output of the Codex process you started. Follow its instructions and warnings.</p>' +
     '<p id="console-status" role="status">Starting the native Codex console…</p>' +
     '<pre id="native-output" aria-label="Native Codex output"></pre>' +
-    '<p><a href="/">Connected accounts</a></p>' + script), 200, "text/html; charset=utf-8", nonce);
+    '<p><a href="/">Connected accounts</a></p>' + script), 200, "text/html; charset=utf-8", { nonce });
 }
 
 export default class Broker extends WorkerEntrypoint<Env> {
@@ -139,7 +142,8 @@ export default class Broker extends WorkerEntrypoint<Env> {
           native?.health === "connected" ? "<p>Codex authorization is saved.</p>" :
           native?.health === "leased" ? "<p>A native operation is in progress.</p>" + startForm :
           "<p>Start the native Codex console, then follow its phone approval instructions.</p>" + startForm;
-        return reply(page(description), 200, "text/html; charset=utf-8");
+        // The browser needs the same-origin form POST's Origin for the CSRF check.
+        return reply(page(description), 200, "text/html; charset=utf-8", { referrerPolicy: "same-origin" });
       }
       const account = await this.env.CREDENTIALS.getByName(identity.namespace).status();
       return reply(JSON.stringify({ enrollment: enabled ? "native_console" : "unavailable", account, native }), 200, "application/json");
