@@ -4,7 +4,7 @@ OpenAI documents [device login from the native Codex CLI on a headless host](htt
 
 ## Phone enrollment
 
-Open the broker on the phone and sign in as the owner. **Run codex login --device-auth** starts a real Codex CLI process in a dedicated cloud container. The console displays that process's output with the original provider warning intact. It never extracts or generates device codes. Follow the native prompt only after starting this specific login yourself. The native CLI handles the OpenAI exchange. The browser receives neither the OAuth cache nor the OAuth tokens.
+Open the broker on the phone and sign in as the owner. **Run codex login --device-auth** starts a real Codex CLI process in a dedicated cloud container. The console displays that process's output with the original provider warning intact. The console offers a copy button and opens the official OpenAI sign-in page in a separate tab. Use the controls only for a native login you started. The code stays in the console until you copy it. Follow the native prompt only after starting this specific login yourself. The native CLI handles the OpenAI exchange. The browser receives neither the OAuth cache nor the OAuth tokens.
 
 The broker persists the isolated native file automatically, even if the browser leaves after the operator approves. The Durable Object polls its private container and destroys it after saving the file. The flow requires neither the Mac nor a local terminal. End-to-end device sign-in must be verified after deployment against the intended workspace. If the command cannot use device login, browser-only authorization through this broker is unavailable.
 

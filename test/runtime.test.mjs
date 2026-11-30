@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
 import { test } from "node:test";
+import { runInNewContext } from "node:vm";
 import { build } from "esbuild";
 import { convertV4MiniflareOptions, Miniflare } from "miniflare";
 import { withNativeCodexCache } from "../runtime/native-auth.mjs";
@@ -306,6 +307,51 @@ test("the owner can start the native console and alarms save enrollment and main
   assert.equal(page.status, 200);
   assert.match(page.headers.get("Content-Security-Policy"), /script-src 'nonce-/);
   assert.equal(page.headers.get("Cache-Control"), "no-store");
+  const html = await page.text();
+  assert.match(html, /href="https:\/\/auth\.openai\.com\/codex\/device" target="_blank" rel="noopener noreferrer"/);
+  const script = html.match(/<script nonce="[^"]+">([\s\S]+)<\/script>/)[1];
+  const prompt = [
+    "   https://auth.openai.com/codex/device",
+    "",
+    "2. Enter this one-time code (expires in 15 minutes)",
+    "   TEST-SYNTH",
+    "",
+    "Continue only if you started this login in Codex. If a website or another person gave you this code, cancel.",
+  ].join("\n");
+  let snapshot = { state: "running", output: prompt.replace("auth.openai.com", "example.com") };
+  let nextPoll;
+  let copyCode;
+  const clipboard = [];
+  const elements = {
+    "native-output": {},
+    "console-status": {},
+    "device-actions": {},
+    "copy-status": {},
+    "copy-code": { addEventListener: (_, listener) => { copyCode = listener; } },
+  };
+  await runInNewContext(script, {
+    document: { getElementById: (id) => elements[id] },
+    fetch: async () => Response.json(snapshot),
+    window: { setTimeout: (poll) => { nextPoll = poll; } },
+    navigator: { clipboard: { writeText: async (value) => { clipboard.push(value); } } },
+  });
+  assert.equal(elements["device-actions"].hidden, true);
+  await copyCode();
+  assert.deepEqual(clipboard, []);
+  snapshot = { state: "running", output: prompt };
+  await nextPoll();
+  assert.equal(elements["device-actions"].hidden, false);
+  assert.equal(elements["native-output"].textContent, prompt);
+  assert.deepEqual(clipboard, []);
+  await copyCode();
+  assert.deepEqual(clipboard, ["TEST-SYNTH"]);
+  assert.equal(elements["copy-status"].textContent, "Code copied.");
+  snapshot = { state: "connected" };
+  await nextPoll();
+  await copyCode();
+  assert.equal(elements["device-actions"].hidden, true);
+  assert.equal(elements["native-output"].textContent, "");
+  assert.deepEqual(clipboard, ["TEST-SYNTH"]);
   const console = await runtime.dispatchFetch(consoleUrl, { headers });
   assert.equal(console.status, 200);
   assert.match((await console.json()).output, /Continue only if you started this login in Codex/);
