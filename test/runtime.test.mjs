@@ -353,6 +353,14 @@ test("a configurable pool grants independent sessions concurrently and assigns t
   assert.deepEqual([first.slot, second.slot].sort(), [1, 2]);
   assert.notEqual(first.auth, second.auth);
   assert.equal(await pool.checkin(firstId, second.slot, first.leaseId, first.auth), false);
+  const rotated = first.auth.replace(/synthetic-refresh-[0-9]+/, "synthetic-refresh-99");
+  assert.equal(await pool.checkpoint(firstId, second.slot, first.leaseId, 1, rotated), false);
+  assert.equal(await pool.checkpoint(firstId, first.slot, first.leaseId, 1, rotated), true);
+  assert.equal(await pool.checkpoint(firstId, first.slot, first.leaseId, 1, rotated), true);
+  assert.equal(await pool.checkpoint(firstId, first.slot, first.leaseId, 2, first.auth), false);
+  assert.equal(await pool.checkin(firstId, first.slot, first.leaseId, first.auth, 1), false);
+  const stillLeased = slots.getByName(JSON.stringify(first.slot === 1 ? owner : [...owner, first.slot]));
+  assert.equal((await stillLeased.status()).health, "leased");
   let thirdLease;
   const queued = (async () => { thirdLease = await pool.waitForCredential(queuedId); })();
   await pause(650);
@@ -363,7 +371,7 @@ test("a configurable pool grants independent sessions concurrently and assigns t
   assert.equal(thirdLease.slot, second.slot);
   assert.equal(thirdLease.auth, second.auth);
   assert.equal(await pool.checkin(queuedId, thirdLease.slot, thirdLease.leaseId, thirdLease.auth), true);
-  assert.equal(await pool.checkin(firstId, first.slot, first.leaseId, first.auth), true);
+  assert.equal(await pool.checkin(firstId, first.slot, first.leaseId, rotated, 1), true);
 
   const primary = slots.getByName(JSON.stringify(owner));
   await primary.failMaintenance(true);

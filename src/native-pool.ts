@@ -106,12 +106,19 @@ export class NativeCodexPool extends DurableObject<NativeCodexBindings> {
     }
   }
 
-  async checkin(requestId: string, slot: number, leaseId: string, auth: string) {
+  async checkpoint(requestId: string, slot: number, leaseId: string, sequence: number, auth: string) {
+    const requests = (await this.ctx.storage.get<RequestSlot[]>("requests")) ?? [];
+    if (!requests.some((entry) => entry.id === requestId && entry.slot === slot && entry.leaseId === leaseId)) return false;
+    const credential = nativeCredential(this.env, this.env.NATIVE_CODEX_OWNER_SUBJECT ?? "", slot);
+    return await credential?.checkpoint(leaseId, sequence, auth) ?? false;
+  }
+
+  async checkin(requestId: string, slot: number, leaseId: string, auth: string, sequence?: number) {
     const reservation = await this.#exclusive(async () =>
       ((await this.ctx.storage.get<RequestSlot[]>("requests")) ?? []).find((entry) => entry.id === requestId));
     if (reservation && (reservation.slot !== slot || reservation.leaseId !== leaseId)) return false;
     const credential = nativeCredential(this.env, this.env.NATIVE_CODEX_OWNER_SUBJECT ?? "", slot);
-    if (!credential || !await credential.checkin(leaseId, auth)) return false;
+    if (!credential || !await credential.checkin(leaseId, auth, sequence)) return false;
     if (reservation) {
       await this.#exclusive(async () => {
         const requests = (await this.ctx.storage.get<RequestSlot[]>("requests")) ?? [];

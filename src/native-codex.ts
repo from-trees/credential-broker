@@ -22,6 +22,7 @@ interface NativeState {
   waiters?: { id: string; lastSeen: number }[];
   validation?: { requestId: string; ok: boolean; at: number };
   lastCommit?: { leaseId: string; digest: string };
+  checkpoint?: { sequence: number; digest: string };
 }
 const MAX_CACHE_BYTES = 64 * 1024;
 const WAIT_HEARTBEAT_MS = 15_000;
@@ -56,7 +57,7 @@ async function digest(raw: string) {
 export class NativeCodexCredential extends DurableObject<NativeEnvironment> {
   #queue: Promise<unknown> = Promise.resolve();
 
-  protected leaseDuration() { return 20 * 60_000; }
+  protected leaseDuration(queued = false) { return (queued ? 45 : 20) * 60_000; }
 
   #exclusive<T>(operation: () => Promise<T>): Promise<T> {
     const pending = this.#queue.then(operation);
@@ -97,9 +98,9 @@ export class NativeCodexCredential extends DurableObject<NativeEnvironment> {
     if (mode === "enroll" && state.cache) return { kind: "already_enrolled" } as const;
     const keys = await keyring<string>(this.env);
     const auth = state.cache ? await keys.open(this.ctx.id.toString(), state.version, state.cache) : null;
-    const lease = { id: crypto.randomUUID(), mode, managed, requestId, validationFor, expiresAt: Date.now() + this.leaseDuration() };
+    const lease = { id: crypto.randomUUID(), mode, managed, requestId, validationFor, expiresAt: Date.now() + this.leaseDuration(!!requestId) };
     await this.#store({
-      ...state, lease, enrollmentFailure: undefined, validation: undefined,
+      ...state, lease, enrollmentFailure: undefined, validation: undefined, checkpoint: undefined,
       waiters: requestId ? state.waiters?.filter((waiter) => waiter.id !== requestId) : state.waiters,
     });
     return { kind: "granted", leaseId: lease.id, expiresAt: lease.expiresAt, auth } as const;
@@ -166,7 +167,7 @@ export class NativeCodexCredential extends DurableObject<NativeEnvironment> {
     if (state.lastCommit?.leaseId === leaseId) return state.lastCommit.digest === hash;
     if (state.identity && identity !== state.identity) throw new Error("native_account_changed");
     const keys = await keyring<string>(this.env);
-    const version = state.lastCommit?.digest === hash && state.cache?.keyId === keys.active
+    const version = (state.checkpoint?.digest ?? state.lastCommit?.digest) === hash && state.cache?.keyId === keys.active
       ? state.version : state.version + 1;
     const cache = version === state.version ? state.cache! : await keys.seal(this.ctx.id.toString(), version, auth);
     const savedAt = Date.now();
@@ -187,7 +188,38 @@ export class NativeCodexCredential extends DurableObject<NativeEnvironment> {
     return true;
   }
 
-  async checkin(leaseId: string, auth: string) { return this.#exclusive(() => this.#checkin(leaseId, auth)); }
+  async checkpoint(leaseId: string, sequence: number, auth: string) {
+    return this.#exclusive(async () => {
+      const state = await this.#read();
+      if (!Number.isSafeInteger(sequence) || sequence < 1 || state.lease?.id !== leaseId ||
+          !state.lease.requestId || state.lease.managed) return false;
+      if (cacheIdentity(auth) !== state.identity) throw new Error("native_account_changed");
+      const hash = await digest(auth);
+      if (state.checkpoint && sequence <= state.checkpoint.sequence) {
+        return sequence === state.checkpoint.sequence && hash === state.checkpoint.digest;
+      }
+      if (state.checkpoint && hash === state.lastCommit?.digest && hash !== state.checkpoint.digest) return false;
+      const keys = await keyring<string>(this.env);
+      const currentHash = state.checkpoint?.digest ?? state.lastCommit?.digest;
+      const version = currentHash === hash && state.cache?.keyId === keys.active ? state.version : state.version + 1;
+      const cache = version === state.version ? state.cache! : await keys.seal(this.ctx.id.toString(), version, auth);
+      await this.#store({ ...state, cache, version, savedAt: Date.now(), checkpoint: { sequence, digest: hash } });
+      return true;
+    });
+  }
+
+  async checkin(leaseId: string, auth: string, sequence?: number) {
+    return this.#exclusive(async () => {
+      const state = await this.#read();
+      if (state.lease?.id === leaseId && state.checkpoint) {
+        if (!Number.isSafeInteger(sequence) || sequence! < state.checkpoint.sequence) return false;
+        const hash = await digest(auth);
+        if (sequence === state.checkpoint.sequence && hash !== state.checkpoint.digest) return false;
+        if (hash === state.lastCommit?.digest && hash !== state.checkpoint.digest) return false;
+      }
+      return this.#checkin(leaseId, auth);
+    });
+  }
 
   async cancelEnrollment(leaseId: string) {
     return this.#exclusive(async () => {
@@ -368,7 +400,11 @@ export class NativeCodexRunner extends WorkerEntrypoint<NativeCodexBindings> {
   }
 
   async waitForCredential(requestId: string) { return this.#pool().waitForCredential(requestId); }
-  async checkin(requestId: string, slot: number, leaseId: string, auth: string) {
-    return this.#pool().checkin(requestId, slot, leaseId, auth);
+  async checkpoint(requestId: string, slot: number, leaseId: string, sequence: number, auth: string) {
+    return this.#pool().checkpoint(requestId, slot, leaseId, sequence, auth);
+  }
+
+  async checkin(requestId: string, slot: number, leaseId: string, auth: string, sequence?: number) {
+    return this.#pool().checkin(requestId, slot, leaseId, auth, sequence);
   }
 }
