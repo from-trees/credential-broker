@@ -8,6 +8,7 @@ Configure a GitHub `production` environment restricted to protected main. Provid
 
 | Setting | GitHub environment type | Purpose |
 | --- | --- | --- |
+| `BROKER_CODEX_SESSION_LIMIT` | Variable | Optional session and native-container limit, from 1 to 16. Defaults to 3. |
 | `BROKER_HOST` | Variable | Exact broker hostname |
 | `BROKER_ACCESS_ISSUER` | Variable | Cloudflare Access team issuer |
 | `CLOUDFLARE_ACCOUNT_ID` | Secret | Cloudflare account owning the Worker and Access app |

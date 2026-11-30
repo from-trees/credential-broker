@@ -1,9 +1,10 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
 import { createRemoteJWKSet, jwtVerify } from "jose";
 import { Credential } from "./credential";
-import { nativeCredential, type NativeCodexBindings } from "./native-codex";
+import { nativeCredential, nativeSessionLimit, type NativeCodexBindings } from "./native-codex";
 
 export { Credential };
+export { NativeCodexPool } from "./native-pool";
 export { NativeCodexCredential, NativeCodexRunner } from "./native-codex";
 interface Env extends NativeCodexBindings {
   CREDENTIALS: DurableObjectNamespace<Credential>;
@@ -65,6 +66,8 @@ main{padding-top:clamp(2rem,10vw,5rem)}h1{font-size:clamp(2rem,7vw,3.3rem);line-
 section{background:#fff;border:1px solid #cbd1c7;border-radius:1rem;padding:clamp(1.25rem,4vw,2rem)}
 h2{font-size:1.25rem;margin:0}p{max-width:55ch;margin:.5rem 0 0}
 button{font:inherit;color:white;background:#1e4936;border:0;border-radius:.5rem;padding:.7rem 1rem;margin-top:1rem}
+.codex-session+.codex-session{margin-top:1.2rem;padding-top:1rem;border-top:1px solid #cbd1c7}
+.codex-session h3{margin:.6rem 0 0}
 #native-output{-webkit-user-select:text;user-select:text}
 #device-actions button{margin:0 .6rem 0 0}
 #device-actions a{display:inline-block;padding:.7rem 0}
@@ -77,14 +80,17 @@ ${contents}
 
 
 const consolePath = "/v1/admin/native-console";
-const startForm = '<form method="post" action="' + consolePath +
-  '"><button>Run codex login --device-auth</button></form>';
+function consoleUrl(slot: number) { return slot === 1 ? consolePath : consolePath + "?slot=" + slot; }
+function startForm(slot: number) {
+  return '<form method="post" action="' + consoleUrl(slot) +
+    '"><button>Run codex login --device-auth</button></form>';
+}
 
 const deviceApprovalUrl = "https://auth.openai.com/codex/device";
 // Match the pinned CLI's code line only when its original warning is present.
 const devicePromptCode = /^2\. Enter this one-time code \(expires in 15 minutes\)\r?\n[ \t]+([A-Z0-9]+-[A-Z0-9]+)\r?\n\r?\nContinue only if you started this login in Codex\. If a website or another person gave you this code, cancel\.$/m;
 
-function consolePage() {
+function consolePage(slot: number) {
   const nonce = crypto.randomUUID();
   const script = `<script nonce="${nonce}">
 const output = document.getElementById("native-output");
@@ -123,7 +129,7 @@ const failures = {
 };
 async function poll() {
   try {
-    const response = await fetch("/v1/admin/native-console", {cache:"no-store"});
+    const response = await fetch(${JSON.stringify(consoleUrl(slot))}, {cache:"no-store"});
     if (!response.ok) throw new Error("status_unavailable");
     const session = await response.json();
     showPrompt(session.state === "running" ? (session.output ?? "") : "");
@@ -163,7 +169,10 @@ export default class Broker extends WorkerEntrypoint<Env> {
     }
     const identity = await identify(request, this.env);
     if (!identity) return reply("Access denied", 403);
-    const credential = identity.role === "owner" ? nativeCredential(this.env, identity.subject) : undefined;
+    const limit = nativeSessionLimit(this.env);
+    const slot = Number(url.searchParams.get("slot") ?? "1");
+    if (!Number.isInteger(slot) || slot < 1 || slot > limit) return reply("Not found", 404);
+    const credential = identity.role === "owner" ? nativeCredential(this.env, identity.subject, slot) : undefined;
     const enabled = this.env.NATIVE_CODEX_CONSOLE === "enabled" && !!credential;
     try {
       if (url.pathname === consolePath) {
@@ -171,7 +180,7 @@ export default class Broker extends WorkerEntrypoint<Env> {
         if (request.method === "POST") {
           if (request.headers.get("Origin") !== url.origin) return reply("Access denied", 403);
           const result = await credential.startConsole();
-          return result === "started" || result === "busy" || result === "failed" ? consolePage() : reply("Enrollment is unavailable", 409);
+          return result === "started" || result === "busy" || result === "failed" ? consolePage(slot) : reply("Enrollment is unavailable", 409);
         }
         const session = await credential.consoleStatus();
         // Strip only ANSI display styling. Leave the native prompt text, including warnings, intact.
@@ -180,16 +189,25 @@ export default class Broker extends WorkerEntrypoint<Env> {
         return reply(JSON.stringify({ state: session.state, output, reason: "reason" in session ? session.reason : undefined }), 200, "application/json");
       }
       const native = await credential?.status();
+      const sessions = enabled ? await Promise.all(Array.from({ length: limit }, async (_, index) => {
+        const number = index + 1;
+        const state = number === slot ? native : await nativeCredential(this.env, identity.subject, number)?.status();
+        return { slot: number, ...state };
+      })) : [];
       if (url.pathname === "/") {
         const description = !enabled ? "<p>The cloud Codex console is unavailable.</p>" :
-          native?.health === "connected" ? "<p>Codex authorization is saved.</p>" :
-          native?.health === "leased" ? "<p>A native operation is in progress.</p>" + startForm :
-          "<p>Start the native Codex console, then follow its phone approval instructions.</p>" + startForm;
+          sessions.map((session) => '<div class="codex-session"><h3>Session ' + session.slot + '</h3>' +
+            (session.health === "connected" ? "<p>Codex authorization is saved.</p>" :
+              session.health === "leased" ? "<p>A native operation is in progress.</p>" + startForm(session.slot) :
+              "<p>Start a separate Codex login for this session.</p>" + startForm(session.slot)) + "</div>").join("");
         // The browser needs the same-origin form POST's Origin for the CSRF check.
         return reply(page(description), 200, "text/html; charset=utf-8", { referrerPolicy: "same-origin" });
       }
       const account = await this.env.CREDENTIALS.getByName(identity.namespace).status();
-      return reply(JSON.stringify({ enrollment: enabled ? "native_console" : "unavailable", account, native }), 200, "application/json");
+      return reply(JSON.stringify({
+        enrollment: enabled ? "native_console" : "unavailable", account, native,
+        ...(enabled ? { sessions } : {}),
+      }), 200, "application/json");
     } catch {
       return reply("Status unavailable", 503);
     }

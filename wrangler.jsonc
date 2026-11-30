@@ -17,6 +17,10 @@
       {
         "name": "NATIVE_CODEX",
         "class_name": "NativeCodexCredential"
+      },
+      {
+        "name": "NATIVE_CODEX_POOL",
+        "class_name": "NativeCodexPool"
       }
     ]
   },
@@ -31,6 +35,12 @@
       "tag": "v2",
       "new_sqlite_classes": [
         "NativeCodexCredential"
+      ]
+    },
+    {
+      "tag": "v3",
+      "new_sqlite_classes": [
+        "NativeCodexPool"
       ]
     }
   ]

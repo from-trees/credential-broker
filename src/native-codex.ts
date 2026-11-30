@@ -1,5 +1,6 @@
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { decodeJwt } from "jose";
+import type { NativeCodexPool } from "./native-pool";
 import { keyring, type Envelope, type KeyBindings } from "./crypto";
 
 type Mode = "enroll" | "run";
@@ -136,7 +137,11 @@ export class NativeCodexCredential extends DurableObject<NativeEnvironment> {
 
         const validation = state.validation;
         if (validation && validation.requestId === requestId && now - validation.at < VALIDATION_FRESH_MS) {
-          if (validation.ok) return this.#checkout("run", false, requestId);
+          if (validation.ok) {
+            const grant = await this.#checkout("run", false, requestId);
+            if (grant.kind === "granted" || grant.kind === "reauthorize") return grant;
+            return { kind: "waiting" } as const;
+          }
           await this.#store({ ...state, waiters: waiters.slice(1) });
           return { kind: "validation_failed" } as const;
         }
@@ -333,26 +338,37 @@ export class NativeCodexCredential extends DurableObject<NativeEnvironment> {
 
 export interface NativeCodexBindings {
   NATIVE_CODEX?: DurableObjectNamespace<NativeCodexCredential>;
+  NATIVE_CODEX_POOL?: DurableObjectNamespace<NativeCodexPool>;
+  NATIVE_CODEX_SESSION_LIMIT?: string;
   NATIVE_CODEX_OWNER_SUBJECT?: string;
   NATIVE_CODEX_CONSOLE?: string;
   ACCESS_ISSUER?: string;
 }
 
-export function nativeCredential(env: NativeCodexBindings, subject: string) {
-  if (!subject || subject !== env.NATIVE_CODEX_OWNER_SUBJECT || !env.ACCESS_ISSUER) return undefined;
-  return env.NATIVE_CODEX?.getByName(JSON.stringify([env.ACCESS_ISSUER, subject]));
+export function nativeSessionLimit(env: NativeCodexBindings) {
+  const limit = Number(env.NATIVE_CODEX_SESSION_LIMIT ?? "3");
+  return Number.isSafeInteger(limit) && limit >= 1 && limit <= 16 ? limit : 3;
 }
 
-// This RPC entry point is an explicit capability for the one trusted native
-// runner. Only its supervisor should receive the service binding.
+export function nativeCredential(env: NativeCodexBindings, subject: string, slot = 1) {
+  if (!subject || subject !== env.NATIVE_CODEX_OWNER_SUBJECT || !env.ACCESS_ISSUER ||
+      !Number.isInteger(slot) || slot < 1 || slot > 16) return undefined;
+  // Preserve the original Durable Object name for the existing enrollment.
+  const name = slot === 1 ? [env.ACCESS_ISSUER, subject] : [env.ACCESS_ISSUER, subject, slot];
+  return env.NATIVE_CODEX?.getByName(JSON.stringify(name));
+}
+
+// Only the explicitly configured private runtime supervisor receives this binding.
 export class NativeCodexRunner extends WorkerEntrypoint<NativeCodexBindings> {
-  #credential() {
-    const credential = nativeCredential(this.env, this.env.NATIVE_CODEX_OWNER_SUBJECT ?? "");
-    if (!credential) throw new Error("native_codex_runner_unconfigured");
-    return credential;
+  #pool() {
+    if (!this.env.NATIVE_CODEX_OWNER_SUBJECT || !this.env.ACCESS_ISSUER || !this.env.NATIVE_CODEX_POOL) {
+      throw new Error("native_codex_runner_unconfigured");
+    }
+    return this.env.NATIVE_CODEX_POOL.getByName(JSON.stringify([this.env.ACCESS_ISSUER, this.env.NATIVE_CODEX_OWNER_SUBJECT]));
   }
 
-  async waitForCredential(requestId: string) { return this.#credential().waitForCredential(requestId); }
-  async checkin(leaseId: string, auth: string) { return this.#credential().checkin(leaseId, auth); }
-  async cancelEnrollment(leaseId: string) { return this.#credential().cancelEnrollment(leaseId); }
+  async waitForCredential(requestId: string) { return this.#pool().waitForCredential(requestId); }
+  async checkin(requestId: string, slot: number, leaseId: string, auth: string) {
+    return this.#pool().checkin(requestId, slot, leaseId, auth);
+  }
 }
