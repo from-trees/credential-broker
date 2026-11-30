@@ -227,7 +227,7 @@ test("signed Access credentials require the intended audience and an enrolled su
   }
   const accepted = await status("owner", "test-audience");
   assert.equal(accepted.status, 200);
-  assert.deepEqual(await accepted.json(), { enrollment: "unavailable", account: null });
+  assert.deepEqual(await accepted.json(), { enrollment: "unavailable", account: null, artifacts: "disabled" });
   assert.equal((await status("employee", "test-audience")).status, 403);
   assert.equal((await status("owner", "different-audience")).status, 403);
 });

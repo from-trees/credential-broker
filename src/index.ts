@@ -3,10 +3,13 @@ import { createRemoteJWKSet, jwtVerify } from "jose";
 import { Credential } from "./credential";
 import { nativeCredential, nativeSessionLimit, type NativeCodexBindings } from "./native-codex";
 
+import { artifactsHealth, type ArtifactsBindings } from "./artifacts";
+
+export { ArtifactsLease, MetisArtifactsExecution, MetisArtifactsPublisher } from "./artifacts";
 export { Credential };
 export { NativeCodexPool } from "./native-pool";
 export { NativeCodexCredential, NativeCodexRunner } from "./native-codex";
-interface Env extends NativeCodexBindings {
+interface Env extends NativeCodexBindings, ArtifactsBindings {
   CREDENTIALS: DurableObjectNamespace<Credential>;
   ADMIN_HOST?: string;
   ACCESS_ISSUER?: string;
@@ -206,6 +209,7 @@ export default class Broker extends WorkerEntrypoint<Env> {
       const account = await this.env.CREDENTIALS.getByName(identity.namespace).status();
       return reply(JSON.stringify({
         enrollment: enabled ? "native_console" : "unavailable", account, native,
+        artifacts: artifactsHealth(this.env),
         ...(enabled ? { sessions } : {}),
       }), 200, "application/json");
     } catch {

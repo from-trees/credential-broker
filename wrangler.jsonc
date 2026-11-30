@@ -21,6 +21,10 @@
       {
         "name": "NATIVE_CODEX_POOL",
         "class_name": "NativeCodexPool"
+      },
+      {
+        "name": "ARTIFACTS_LEASES",
+        "class_name": "ArtifactsLease"
       }
     ]
   },
@@ -41,6 +45,12 @@
       "tag": "v3",
       "new_sqlite_classes": [
         "NativeCodexPool"
+      ]
+    },
+    {
+      "tag": "v4",
+      "new_sqlite_classes": [
+        "ArtifactsLease"
       ]
     }
   ]
