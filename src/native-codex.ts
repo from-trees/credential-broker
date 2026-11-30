@@ -5,7 +5,7 @@ import { keyring, type Envelope, type KeyBindings } from "./crypto";
 type Mode = "enroll" | "run";
 interface NativeEnvironment extends KeyBindings { NATIVE_CODEX_CONSOLE?: string; }
 const enrollmentFailures = [
-  "device_login_disabled", "timed_out", "provider_rejected", "connection_failed", "login_failed", "runner_unavailable",
+  "device_login_disabled", "timed_out", "provider_rejected", "connection_failed", "login_failed", "runner_unavailable", "cache_rejected", "exchange_failed",
 ] as const;
 type EnrollmentFailure = typeof enrollmentFailures[number];
 
@@ -144,23 +144,40 @@ export class NativeCodexCredential extends DurableObject<NativeEnvironment> {
   protected async nativeRunner(leaseId: string, init?: RequestInit) {
     const runner = this.ctx.container;
     if (!runner) throw new Error("native_runner_unavailable");
-    if (init?.method === "POST") {
-      if (!runner.running) runner.start({ enableInternet: true });
-      await runner.setInactivityTimeout(90_000);
-      const port = runner.getTcpPort(8080);
-      let ready = false;
-      for (let attempt = 0; attempt < 40 && !ready; attempt++) {
-        try { ready = (await port.fetch("http://runner/ready", { signal: AbortSignal.timeout(750) })).ok; }
-        catch { /* The Container may still be starting. */ }
-        if (!ready) await new Promise((resolve) => setTimeout(resolve, 300));
-      }
-      if (!ready) throw new Error("native_runner_unavailable");
-    }
-    if (!runner.running) throw new Error("native_runner_unavailable");
-    return runner.getTcpPort(8080).fetch("http://runner/session", {
+    const request = {
       ...init, headers: { "x-native-lease": leaseId, "Content-Type": "application/json" },
-      signal: AbortSignal.timeout(5000),
-    });
+    };
+    if (init?.method !== "POST") {
+      if (!runner.running) throw new Error("native_runner_unavailable");
+      return runner.getTcpPort(8080).fetch("http://runner/session", {
+        ...request, signal: AbortSignal.timeout(5000),
+      });
+    }
+
+    // A recent shutdown or rollout can temporarily prevent allocation.
+    // Repeated requests use the same lease, including after a lost response.
+    const deadline = Date.now() + 60_000;
+    let retryDelay = 300;
+    while (Date.now() < deadline) {
+      try {
+        if (!runner.running) {
+          runner.start({ enableInternet: true });
+          await runner.setInactivityTimeout(90_000);
+        }
+        const port = runner.getTcpPort(8080);
+        const response = await port.fetch("http://runner/session", {
+          ...request, signal: AbortSignal.timeout(Math.min(5000, deadline - Date.now())),
+        });
+        if (response.status === 202 || response.status === 400 || response.status === 403) return response;
+        await response.body?.cancel();
+      } catch {
+        // Allocation and port readiness can both fail while the runner starts.
+      }
+      const remaining = deadline - Date.now();
+      if (remaining > 0) await scheduler.wait(Math.min(retryDelay, remaining));
+      retryDelay = Math.min(retryDelay * 2, 2000);
+    }
+    throw new Error("native_runner_unavailable");
   }
 
   protected async stopNativeRunner() {
@@ -201,14 +218,20 @@ export class NativeCodexCredential extends DurableObject<NativeEnvironment> {
     if (payload.state === "running") {
       return { state: "running", output: lease.mode === "enroll" ? payload.output : undefined } as const;
     }
+    let failure = payload.reason && enrollmentFailures.includes(payload.reason) ? payload.reason : "login_failed";
     if (payload.state === "finished" && typeof payload.auth === "string") {
-      const saved = await this.#checkin(lease.id, payload.auth, lease.mode === "run" ? payload.ok === true : undefined);
-      await this.stopNativeRunner().catch(() => undefined);
-      return { state: saved ? "connected" : "failed" } as const;
+      try {
+        const saved = await this.#checkin(lease.id, payload.auth, lease.mode === "run" ? payload.ok === true : undefined);
+        if (saved) {
+          await this.stopNativeRunner().catch(() => undefined);
+          return { state: "connected" } as const;
+        }
+      } catch (error) {
+        if (!(error instanceof Error) || !["invalid_native_cache", "native_account_changed"].includes(error.message)) throw error;
+      }
+      failure = "cache_rejected";
     }
-    const enrollmentFailure = lease.mode === "enroll"
-      ? (payload.reason && enrollmentFailures.includes(payload.reason) ? payload.reason : "login_failed")
-      : undefined;
+    const enrollmentFailure = lease.mode === "enroll" ? failure : undefined;
     // A lost maintenance process may already have rotated the refresh token.
     await this.#store({
       ...state, lease: undefined, nextMaintenance: undefined, enrollmentFailure,

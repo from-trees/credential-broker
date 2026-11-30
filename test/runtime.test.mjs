@@ -365,6 +365,13 @@ test("the owner can start the native console and alarms save enrollment and main
   assert.equal((await runtime.dispatchFetch(consoleUrl, { method: "POST", headers })).status, 200);
   const retry = await runtime.dispatchFetch(consoleUrl, { headers });
   assert.equal((await retry.json()).state, "running");
+  await native.finishEnrollment('{"auth_mode":"apikey"}');
+  for (let poll = 0; poll < 2; poll++) {
+    const response = await runtime.dispatchFetch(consoleUrl, { headers });
+    assert.deepEqual(await response.json(), { state: "failed", reason: "cache_rejected" });
+  }
+  assert.equal((await native.status()).health, "unconnected");
+  assert.equal((await runtime.dispatchFetch(consoleUrl, { method: "POST", headers })).status, 200);
   await native.finishEnrollment(nativeAuth(1));
   const deadline = Date.now() + 7000;
   while ((await native.status()).health !== "connected" && Date.now() < deadline) await pause(35);
