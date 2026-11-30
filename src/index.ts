@@ -117,6 +117,8 @@ const failures = {
   timed_out: "The device-code login expired.",
   provider_rejected: "The sign-in service rejected the Codex device-code request.",
   connection_failed: "Codex could not connect securely to the sign-in service.",
+  cache_rejected: "Codex returned a session the broker could not save for this account.",
+  exchange_failed: "Codex could not exchange the device approval for a session.",
   runner_unavailable: "The broker could not start the native Codex container.",
 };
 async function poll() {

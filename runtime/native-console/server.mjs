@@ -42,6 +42,7 @@ async function readInput(request) {
 
 function enrollmentFailure(stderr, exit) {
   if (/device code login is not enabled|ChatGPT login is disabled/i.test(stderr)) return "device_login_disabled";
+  if (/device code exchange failed/i.test(stderr)) return "exchange_failed";
   if (/device auth timed out/i.test(stderr) || exit === null) return "timed_out";
   if (/device (?:code request|auth) failed with status [45][0-9]{2}/i.test(stderr)) return "provider_rejected";
   if (/certificate|error sending request|connection (?:refused|reset)|dns error/i.test(stderr)) return "connection_failed";
@@ -99,14 +100,17 @@ createServer(async (request, response) => {
       return send(response, 200, operation.result ?? { state: "running", output: operation.output });
     }
     if (request.method !== "POST" || request.url !== "/session") return send(response, 404, {});
-    if (operation) return send(response, operation.id === id ? 202 : 409, {});
+    if (operation?.id === id) return send(response, 202, {});
+    if (operation && !operation.result) return send(response, 409, {});
     const { mode, auth } = await readInput(request);
-    if (operation) return send(response, operation.id === id ? 202 : 409, {});
+    if (operation?.id === id) return send(response, 202, {});
+    if (operation && !operation.result) return send(response, 409, {});
     if (mode !== "enroll" && mode !== "maintain") return send(response, 400, {});
     if (mode === "maintain" && (typeof auth !== "string" || auth.length > maxCacheBytes)) return send(response, 400, {});
-    operation = { id, mode, output: "" };
-    void launch(operation, mode === "maintain" ? auth : undefined).catch(() => {
-      operation.result = { state: "failed" };
+    const current = { id, mode, output: "" };
+    operation = current;
+    void launch(current, mode === "maintain" ? auth : undefined).catch(() => {
+      current.result = { state: "failed" };
     });
     return send(response, 202, {});
   } catch {
