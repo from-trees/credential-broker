@@ -40,17 +40,26 @@ async function readInput(request) {
   return JSON.parse(Buffer.concat(chunks).toString("utf8"));
 }
 
+function enrollmentFailure(stderr, exit) {
+  if (/device code login is not enabled|ChatGPT login is disabled/i.test(stderr)) return "device_login_disabled";
+  if (/device auth timed out/i.test(stderr) || exit === null) return "timed_out";
+  if (/device (?:code request|auth) failed with status [45][0-9]{2}/i.test(stderr)) return "provider_rejected";
+  if (/certificate|error sending request|connection (?:refused|reset)|dns error/i.test(stderr)) return "connection_failed";
+  return "login_failed";
+}
+
 async function launch(current, auth) {
   const home = await mkdtemp(join(tmpdir(), "codex-broker-"));
   try {
     if (auth) await writeFile(join(home, "auth.json"), auth, { mode: 0o600, flag: "wx" });
     const interactive = current.mode === "enroll";
+    let stderr = "";
     const child = spawn("codex", [
       "-c", 'cli_auth_credentials_store="file"', "-c", 'forced_login_method="chatgpt"',
       ...commands[current.mode],
     ], {
-      cwd: home, env: { PATH: process.env.PATH, HOME: home, CODEX_HOME: home, LANG: "C.UTF-8", TERM: "dumb" },
-      stdio: ["ignore", interactive ? "pipe" : "ignore", "ignore"],
+      cwd: home, env: { PATH: process.env.PATH, HOME: home, CODEX_HOME: home, SSL_CERT_FILE: "/etc/ssl/certs/ca-certificates.crt", LANG: "C.UTF-8", TERM: "dumb" },
+      stdio: ["ignore", interactive ? "pipe" : "ignore", interactive ? "pipe" : "ignore"],
       timeout: interactive ? 16 * 60_000 : 120_000, killSignal: "SIGKILL",
     });
     child.stdout?.setEncoding("utf8");
@@ -59,12 +68,16 @@ async function launch(current, auth) {
       if (current.output.length + chunk.length <= maxOutputBytes) current.output += chunk;
       else child.kill("SIGKILL");
     });
+    child.stderr?.setEncoding("utf8");
+    child.stderr?.on("data", (chunk) => {
+      stderr = (stderr + chunk).slice(-maxOutputBytes);
+    });
     const exit = await new Promise((resolve, reject) => {
       child.once("error", reject);
       child.once("close", (code) => resolve(code));
     });
     if (exit === null || (interactive && exit !== 0)) {
-      current.result = { state: "failed" };
+      current.result = { state: "failed", reason: interactive ? enrollmentFailure(stderr, exit) : undefined };
     } else {
       const cache = await readCache(join(home, "auth.json"));
       current.result = { state: "finished", auth: cache, ok: exit === 0 };

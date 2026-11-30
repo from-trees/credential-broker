@@ -24,6 +24,7 @@ jobs:
         run: docker build --tag broker-native-console:ci runtime/native-console
       - name: Verify native Codex commands
         run: |
+          docker run --rm --entrypoint test broker-native-console:ci -s /etc/ssl/certs/ca-certificates.crt
           docker run --rm --entrypoint codex broker-native-console:ci --version | grep -Fx 'codex-cli 0.163.0'
           docker run --rm --entrypoint codex broker-native-console:ci login --help | grep -F -- '--device-auth'
           docker run --rm --entrypoint codex broker-native-console:ci cloud list --help | grep -F -- '--limit'

@@ -82,6 +82,13 @@ function consolePage() {
   const script = `<script nonce="${nonce}">
 const output = document.getElementById("native-output");
 const statusLine = document.getElementById("console-status");
+const failures = {
+  device_login_disabled: "Codex reported that device-code sign-in is unavailable. Check the device-code setting in your ChatGPT Business workspace.",
+  timed_out: "The device-code login expired.",
+  provider_rejected: "The sign-in service rejected the Codex device-code request.",
+  connection_failed: "Codex could not connect securely to the sign-in service.",
+  runner_unavailable: "The broker could not start the native Codex container.",
+};
 async function poll() {
   try {
     const response = await fetch("/v1/admin/native-console", {cache:"no-store"});
@@ -92,7 +99,8 @@ async function poll() {
     if (session.state === "connected" || session.state === "failed" || session.state === "idle") {
       output.textContent = "";
       statusLine.textContent = session.state === "connected"
-        ? "Codex authorization saved." : "The native login ended. Return to Connected accounts to try again.";
+        ? "Codex authorization saved."
+        : (failures[session.reason] ?? "The native login ended.") + " Return to Connected accounts to try again.";
       return;
     }
   } catch {
@@ -128,13 +136,13 @@ export default class Broker extends WorkerEntrypoint<Env> {
         if (request.method === "POST") {
           if (request.headers.get("Origin") !== url.origin) return reply("Access denied", 403);
           const result = await credential.startConsole();
-          return result === "started" || result === "busy" ? consolePage() : reply("Enrollment is unavailable", 409);
+          return result === "started" || result === "busy" || result === "failed" ? consolePage() : reply("Enrollment is unavailable", 409);
         }
         const session = await credential.consoleStatus();
         // Strip only ANSI display styling. Leave the native prompt text, including warnings, intact.
         const output = "output" in session && typeof session.output === "string"
           ? session.output.replace(/\x1b\[[0-9;]*m/g, "") : undefined;
-        return reply(JSON.stringify({ state: session.state, output }), 200, "application/json");
+        return reply(JSON.stringify({ state: session.state, output, reason: "reason" in session ? session.reason : undefined }), 200, "application/json");
       }
       const native = await credential?.status();
       if (url.pathname === "/") {
