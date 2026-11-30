@@ -13,7 +13,7 @@ import { exportJWK, generateKeyPair, SignJWT } from "jose";
 const { outputFiles: [worker] } = await build({
   stdin: {
     loader: "ts", resolveDir: process.cwd(), contents: `
-      export { default } from "./src/index";
+      export { default, NativeCodexPool } from "./src/index";
       import { NativeCodexCredential } from "./src/native-codex";
       export class NativeFixture extends NativeCodexCredential {
         async nativeRunner(leaseId, init) {
@@ -25,7 +25,8 @@ const { outputFiles: [worker] } = await build({
           const operation = await this.ctx.storage.get("fixture-runner");
           if (!operation || operation.leaseId !== leaseId) return new Response(null, { status: 404 });
           if (operation.mode === "maintain") return Response.json({
-            state: "finished", ok: true, auth: operation.auth.replaceAll("-1", "-2"),
+            state: "finished", ok: !await this.ctx.storage.get("fixture-maintenance-failed"),
+            auth: operation.auth.replaceAll("-1", "-2"),
           });
           if (await this.ctx.storage.get("fixture-enrollment-failed")) {
             return Response.json({ state: "failed", reason: "connection_failed", output: "private native diagnostic" });
@@ -36,6 +37,9 @@ const { outputFiles: [worker] } = await build({
           });
         }
         async stopNativeRunner() { await this.ctx.storage.delete("fixture-runner"); }
+        async failMaintenance(enabled) {
+          await this.ctx.storage.put("fixture-maintenance-failed", enabled);
+        }
         async failEnrollment(enabled) {
           await this.ctx.storage.put("fixture-enrollment-failed", enabled);
         }
@@ -44,6 +48,10 @@ const { outputFiles: [worker] } = await build({
           const record = await this.ctx.storage.get("native-codex");
           await this.ctx.storage.put("native-codex", { ...record, nextMaintenance: Date.now() - 1 });
           await this.ctx.storage.setAlarm(Date.now() + 20);
+        }
+        async pendingCredentialRequests() {
+          const record = await this.ctx.storage.get("native-codex");
+          return (record.waiters ?? []).map(({ id }) => id);
         }
         async expire() {
           const record = await this.ctx.storage.get("native-codex");
@@ -89,7 +97,7 @@ const { outputFiles: [worker] } = await build({
   bundle: true, format: "esm", external: ["cloudflare:workers"], write: false,
 });
 
-function start(dir, active = "first", outboundService, consoleEnabled = false) {
+function start(dir, active = "first", outboundService, consoleEnabled = false, sessionLimit) {
   const keys = {
     first: Buffer.alloc(32, 7).toString("base64"),
     second: Buffer.alloc(32, 8).toString("base64"),
@@ -100,6 +108,7 @@ function start(dir, active = "first", outboundService, consoleEnabled = false) {
     durableObjects: {
       CREDENTIALS: { className: "Fixture", useSQLite: true },
       NATIVE_CODEX: { className: "NativeFixture", useSQLite: true },
+      NATIVE_CODEX_POOL: { className: "NativeCodexPool", useSQLite: true },
     },
     resourcePersistencePath: dir || undefined,
     outboundService,
@@ -107,6 +116,7 @@ function start(dir, active = "first", outboundService, consoleEnabled = false) {
       ADMIN_HOST: "broker.example", ACCESS_ISSUER: "https://team.cloudflareaccess.com",
       ACCESS_AUDIENCE: "test-audience", ADMIN_ROLES: '{"owner":"owner"}',
       KEYRING: JSON.stringify({ active, keys }),
+      ...(sessionLimit ? { NATIVE_CODEX_SESSION_LIMIT: String(sessionLimit) } : {}),
       ...(consoleEnabled ? { NATIVE_CODEX_CONSOLE: "enabled", NATIVE_CODEX_OWNER_SUBJECT: "owner" } : {}),
     },
   }));
@@ -278,6 +288,92 @@ test("native refresh survives a Worker restart and can be checked in only by the
   }
 });
 
+test("concurrent credential requests wait in FIFO order for validated broker checkouts", async (t) => {
+  const runtime = start(false, "first", undefined, true);
+  t.after(() => runtime.dispose());
+  const account = (await runtime.getDurableObjectNamespace("NATIVE_CODEX")).getByName("queued-native");
+  assert.equal(await account.startConsole(), "started");
+  await account.finishEnrollment(nativeAuth(1));
+  assert.equal((await account.consoleStatus()).state, "connected");
+
+  const firstId = crypto.randomUUID();
+  const secondId = crypto.randomUUID();
+  const thirdId = crypto.randomUUID();
+  const first = await account.waitForCredential(firstId);
+  assert.equal(first.kind, "granted");
+  assert.equal(first.auth, nativeAuth(2));
+  assert.equal((await account.status()).lastMaintenance, undefined);
+  const replay = await account.waitForCredential(firstId);
+  assert.equal(replay.leaseId, first.leaseId);
+
+  const grants = [];
+  const next = async (id) => {
+    const lease = await account.waitForCredential(id);
+    grants.push(id);
+    return lease;
+  };
+  const second = next(secondId);
+  const deadline = Date.now() + 5000;
+  while (!(await account.pendingCredentialRequests()).length && Date.now() < deadline) await pause(15);
+  const third = next(thirdId);
+  while ((await account.pendingCredentialRequests()).length < 2 && Date.now() < deadline) await pause(15);
+  assert.deepEqual(Array.from(await account.pendingCredentialRequests()), [secondId, thirdId]);
+  assert.deepEqual(grants, []);
+  assert.equal(await account.checkin(first.leaseId, first.auth), true);
+
+  const secondLease = await second;
+  assert.equal(secondLease.kind, "granted");
+  assert.deepEqual(grants, [secondId]);
+  assert.equal(await account.checkin(secondLease.leaseId, secondLease.auth), true);
+
+  const thirdLease = await third;
+  assert.equal(thirdLease.kind, "granted");
+  assert.deepEqual(grants, [secondId, thirdId]);
+  assert.equal(await account.checkin(thirdLease.leaseId, thirdLease.auth), true);
+});
+
+test("a configurable pool grants independent sessions concurrently and assigns the next available slot", async (t) => {
+  const runtime = start(false, "first", undefined, true, 2);
+  t.after(() => runtime.dispose());
+  const issuer = "https://team.cloudflareaccess.com";
+  const owner = [issuer, "owner"];
+  const slots = await runtime.getDurableObjectNamespace("NATIVE_CODEX");
+  for (const slot of [1, 2, 3]) {
+    const credential = slots.getByName(JSON.stringify(slot === 1 ? owner : [...owner, slot]));
+    assert.equal(await credential.startConsole(), "started");
+    await credential.finishEnrollment(nativeAuth(slot * 2 + 1));
+    assert.equal((await credential.consoleStatus()).state, "connected");
+  }
+  const namespace = await runtime.getDurableObjectNamespace("NATIVE_CODEX_POOL");
+  const pool = namespace.getByName(JSON.stringify(owner));
+  const [firstId, secondId, queuedId] = Array.from({ length: 3 }, () => crypto.randomUUID());
+  const [first, second] = await Promise.all([pool.waitForCredential(firstId), pool.waitForCredential(secondId)]);
+  assert.equal(first.kind, "granted");
+  assert.equal(second.kind, "granted");
+  assert.deepEqual([first.slot, second.slot].sort(), [1, 2]);
+  assert.notEqual(first.auth, second.auth);
+  assert.equal(await pool.checkin(firstId, second.slot, first.leaseId, first.auth), false);
+  let thirdLease;
+  const queued = (async () => { thirdLease = await pool.waitForCredential(queuedId); })();
+  await pause(650);
+  assert.equal(thirdLease, undefined);
+  assert.equal(await pool.checkin(secondId, second.slot, second.leaseId, second.auth), true);
+  await queued;
+  assert.equal(thirdLease.kind, "granted");
+  assert.equal(thirdLease.slot, second.slot);
+  assert.equal(thirdLease.auth, second.auth);
+  assert.equal(await pool.checkin(queuedId, thirdLease.slot, thirdLease.leaseId, thirdLease.auth), true);
+  assert.equal(await pool.checkin(firstId, first.slot, first.leaseId, first.auth), true);
+
+  const primary = slots.getByName(JSON.stringify(owner));
+  await primary.failMaintenance(true);
+  const fallbackId = crypto.randomUUID();
+  const fallback = await pool.waitForCredential(fallbackId);
+  assert.equal(fallback.kind, "granted");
+  assert.equal(fallback.slot, 2);
+  assert.equal(await pool.checkin(fallbackId, fallback.slot, fallback.leaseId, fallback.auth), true);
+});
+
 test("the owner can start the native console and alarms save enrollment and maintain its session", async (t) => {
   const { publicKey, privateKey } = await generateKeyPair("RS256");
   const jwk = { ...await exportJWK(publicKey), kid: "native-console-fixture" };
@@ -295,6 +391,11 @@ test("the owner can start the native console and alarms save enrollment and main
   assert.equal(accounts.status, 200);
   assert.match(await accounts.text(), /<form method="post" action="\/v1\/admin\/native-console">/);
   assert.equal(accounts.headers.get("Referrer-Policy"), "same-origin");
+  const pageWithSessions = await runtime.dispatchFetch(admin + "/", { headers });
+  const sessionsHtml = await pageWithSessions.text();
+  assert.match(sessionsHtml, /native-console\?slot=3/);
+  assert.doesNotMatch(sessionsHtml, /native-console\?slot=4/);
+  assert.equal((await runtime.dispatchFetch(consoleUrl + "?slot=4", { headers })).status, 404);
   for (const origin of [undefined, "null", "https://other.example"]) {
     const requestHeaders = new Headers(headers);
     if (origin === undefined) requestHeaders.delete("Origin");

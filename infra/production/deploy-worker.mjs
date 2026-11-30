@@ -30,6 +30,11 @@ config.vars = { ADMIN_HOST: host, ACCESS_ISSUER: issuer, ACCESS_AUDIENCE: audien
 
 const workerSecrets = { ADMIN_ROLES: roles };
 if (keyring) {
+  const sessionLimit = Number(process.env.BROKER_CODEX_SESSION_LIMIT || "3");
+  if (!Number.isSafeInteger(sessionLimit) || sessionLimit < 1 || sessionLimit > 16) {
+    throw new Error("BROKER_CODEX_SESSION_LIMIT must be an integer from 1 to 16.");
+  }
+  config.vars.NATIVE_CODEX_SESSION_LIMIT = String(sessionLimit);
   const configKeyring = JSON.parse(keyring);
   const active = configKeyring?.active;
   const key = typeof active === "string" && Object.hasOwn(configKeyring.keys ?? {}, active)
@@ -47,7 +52,7 @@ if (keyring) {
   config.containers = [{
     class_name: "NativeCodexCredential", image: resolve("runtime/native-console/Dockerfile"),
     image_build_context: resolve("runtime/native-console"),
-    instance_type: "basic", max_instances: 1, ssh: { enabled: false },
+    instance_type: "basic", max_instances: sessionLimit, ssh: { enabled: false },
   }];
 }
 

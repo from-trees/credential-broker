@@ -12,7 +12,9 @@ The broker persists the isolated native file automatically, even if the browser 
 
 The checkout and check-in lease serializes maintenance and trusted runner access. Maintenance uses the documented, read-only [\`codex cloud list\`](https://learn.chatgpt.com/docs/cli/reference#codex-cloud) command. It lists at most one recent cloud task and discards the output. It does not create a task or run inference. In the pinned [CLI source](https://github.com/openai/codex/blob/rust-v0.163.0/codex-rs/cloud-tasks/src/lib.rs), the command loads the native auth manager, which [refreshes near token expiry](https://github.com/openai/codex/blob/rust-v0.163.0/codex-rs/login/src/auth/manager.rs). The Durable Object schedules the check within that native refresh window, saves any updated cache, and schedules another check. Non-JWT access tokens use a daily check. A failed check with a returned cache can retry later. An interrupted operation with no replacement cache requires reauthorization.
 
-The previously added \`NativeCodexRunner\` service binding remains private. The cloud console manages only enrollment and maintenance. Métis needs its own reviewed integration to consume the saved session for coding tasks. Billing remains on the user's ChatGPT credentials. API-key sessions are rejected.
+The private `NativeCodexRunner` binding assigns the oldest waiting request to an available session. The broker validates the selected cache and saves any rotation before granting it exclusively to one runner. Separate sessions can be used in parallel. Enroll each session separately under the same intended ChatGPT Business workspace. The first slot retains the original enrolled session. Sign in through the native prompt for each additional slot.
+
+The broker limits the number of available sessions to three by default. Métis needs its own reviewed integration and sufficient execution capacity to use them. API-key sessions are rejected.
 
 ## Métis findings
 
