@@ -198,10 +198,16 @@ export default class Broker extends WorkerEntrypoint<Env> {
         return { slot: number, ...state };
       })) : [];
       if (url.pathname === "/") {
+        const operations = { task: "Checked out by an execution runner", validation: "Validating authorization",
+          enrollment: "Signing in", maintenance: "Refreshing authorization" };
         const description = !enabled ? "<p>The cloud Codex console is unavailable.</p>" :
           sessions.map((session) => '<div class="codex-session"><h3>Session ' + session.slot + '</h3>' +
             (session.health === "connected" ? "<p>Codex authorization is saved.</p>" :
-              session.health === "leased" ? "<p>A native operation is in progress.</p>" + startForm(session.slot) :
+              session.health === "leased" && session.operation && session.leaseExpiresAt
+                ? "<p>" + operations[session.operation] + ".</p><p>Lease expires " +
+                  new Intl.DateTimeFormat("en-US", { timeZone: "America/Los_Angeles", dateStyle: "medium", timeStyle: "long" })
+                    .format(session.leaseExpiresAt) + ".</p>" +
+                  (session.operation === "enrollment" ? startForm(session.slot) : "") :
               "<p>Start a separate Codex login for this session.</p>" + startForm(session.slot)) + "</div>").join("");
         // The browser needs the same-origin form POST's Origin for the CSRF check.
         return reply(page(description), 200, "text/html; charset=utf-8", { referrerPolicy: "same-origin" });

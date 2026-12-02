@@ -43,13 +43,32 @@ export class NativeCodexPool extends DurableObject<NativeCodexBindings> {
           const slot = index + 1;
           if (request.skippedSlots?.includes(slot)) return { slot, health: undefined };
           const credential = nativeCredential(this.env, this.env.NATIVE_CODEX_OWNER_SUBJECT ?? "", slot);
-          return { slot, health: (await credential?.status())?.health };
+          try {
+            const health = (await credential?.status())?.health;
+            const previous = requests.find((entry) => entry.slot === slot);
+            // The credential may have committed the return before the pool
+            // received its acknowledgement. Reclaim only on a matching receipt.
+            if (health === "connected" && previous?.leaseId &&
+                await credential?.returnStatus(previous.id, previous.leaseId) === "returned") {
+              return { slot, health, returned: previous };
+            }
+            return { slot, health };
+          } catch {
+            return { slot, health: "unavailable" };
+          }
         }));
+        for (const { returned } of slots) {
+          if (returned) requests.splice(requests.indexOf(returned), 1);
+        }
+        if (slots.some(({ health }) => health === "unavailable") &&
+            !slots.some(({ health }) => health === "connected" || health === "leased")) {
+          throw new Error("native_codex_slots_unavailable");
+        }
         const available = slots.find(({ slot, health }) => health === "connected" &&
           !requests.some((entry) => entry.slot === slot));
         if (available) {
           request.slot = available.slot;
-          // Covers runner startup, validation and the subsequent 20-minute lease.
+          // Bounds a reservation whose checkout reply never arrives. The actual lease expiry replaces it on grant.
           request.reservedUntil = now + 22 * 60_000;
           result = { kind: "reserved", slot: available.slot };
         } else if (!slots.some(({ health }) => health === "connected" || health === "leased")) {
@@ -118,13 +137,23 @@ export class NativeCodexPool extends DurableObject<NativeCodexBindings> {
       ((await this.ctx.storage.get<RequestSlot[]>("requests")) ?? []).find((entry) => entry.id === requestId));
     if (reservation && (reservation.slot !== slot || reservation.leaseId !== leaseId)) return false;
     const credential = nativeCredential(this.env, this.env.NATIVE_CODEX_OWNER_SUBJECT ?? "", slot);
-    if (!credential || !await credential.checkin(leaseId, auth, sequence)) return false;
-    if (reservation) {
-      await this.#exclusive(async () => {
-        const requests = (await this.ctx.storage.get<RequestSlot[]>("requests")) ?? [];
-        await this.ctx.storage.put("requests", requests.filter((entry) => entry.id !== requestId || entry.leaseId !== leaseId));
-      });
-    }
+    if (!credential || !await credential.checkin(leaseId, auth, sequence, requestId)) return false;
+    await this.#forgetReturned(requestId, slot, leaseId);
     return true;
+  }
+
+  async returnStatus(requestId: string, slot: number, leaseId: string) {
+    const credential = nativeCredential(this.env, this.env.NATIVE_CODEX_OWNER_SUBJECT ?? "", slot);
+    const status = await credential?.returnStatus(requestId, leaseId) ?? "unknown";
+    if (status === "returned") await this.#forgetReturned(requestId, slot, leaseId);
+    return status;
+  }
+
+  async #forgetReturned(requestId: string, slot: number, leaseId: string) {
+    await this.#exclusive(async () => {
+      const requests = (await this.ctx.storage.get<RequestSlot[]>("requests")) ?? [];
+      const remaining = requests.filter((entry) => entry.id !== requestId || entry.slot !== slot || entry.leaseId !== leaseId);
+      if (remaining.length !== requests.length) await this.ctx.storage.put("requests", remaining);
+    });
   }
 }

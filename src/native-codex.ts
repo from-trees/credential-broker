@@ -22,6 +22,7 @@ interface NativeState {
   waiters?: { id: string; lastSeen: number }[];
   validation?: { requestId: string; ok: boolean; at: number };
   lastCommit?: { leaseId: string; digest: string };
+  lastTaskReturn?: { leaseId: string; requestId: string; digest: string };
   checkpoint?: { sequence: number; digest: string };
 }
 const MAX_CACHE_BYTES = 64 * 1024;
@@ -184,7 +185,12 @@ export class NativeCodexCredential extends DurableObject<NativeEnvironment> {
       ? { requestId: state.lease.validationFor, at: savedAt, ok: maintenanceOk === true &&
           (typeof expiry !== "number" || expiry * 1000 > savedAt) }
       : undefined;
-    await this.#store({ waiters: state.waiters, validation, version, identity, savedAt, cache, lastMaintenance, nextMaintenance, lastCommit: { leaseId, digest: hash } });
+    const lastTaskReturn = state.lease?.requestId
+      ? { leaseId, requestId: state.lease.requestId, digest: hash } : state.lastTaskReturn;
+    await this.#store({
+      waiters: state.waiters, validation, version, identity, savedAt, cache, lastMaintenance, nextMaintenance,
+      lastCommit: { leaseId, digest: hash }, lastTaskReturn,
+    });
     return true;
   }
 
@@ -208,9 +214,23 @@ export class NativeCodexCredential extends DurableObject<NativeEnvironment> {
     });
   }
 
-  async checkin(leaseId: string, auth: string, sequence?: number) {
+  async returnStatus(requestId: string, leaseId: string) {
     return this.#exclusive(async () => {
       const state = await this.#read();
+      if (state.lastTaskReturn?.requestId === requestId && state.lastTaskReturn.leaseId === leaseId) return "returned" as const;
+      if (state.lease?.requestId === requestId && state.lease.id === leaseId) return "active" as const;
+      return "unknown" as const;
+    });
+  }
+
+  async checkin(leaseId: string, auth: string, sequence?: number, requestId?: string) {
+    return this.#exclusive(async () => {
+      const state = await this.#read();
+      if (requestId !== undefined) {
+        const last = state.lastTaskReturn;
+        if (last?.leaseId === leaseId && last.requestId === requestId) return last.digest === await digest(auth);
+        if (state.lease?.id !== leaseId || state.lease.requestId !== requestId) return false;
+      }
       if (state.lease?.id === leaseId && state.checkpoint) {
         if (!Number.isSafeInteger(sequence) || sequence! < state.checkpoint.sequence) return false;
         const hash = await digest(auth);
@@ -234,7 +254,11 @@ export class NativeCodexCredential extends DurableObject<NativeEnvironment> {
     return this.#exclusive(async () => {
       const state = await this.#read();
       const health = state.lease ? "leased" : state.cache ? "connected" : state.version ? "reauthorize" : "unconnected";
-      return { health, version: state.version, savedAt: state.savedAt, nextMaintenance: state.nextMaintenance, lastMaintenance: state.lastMaintenance };
+      const lease = state.lease;
+      const operation: "task" | "validation" | "enrollment" | "maintenance" | undefined = lease?.requestId ? "task" : lease?.validationFor ? "validation"
+        : lease?.mode === "enroll" ? "enrollment" : lease ? "maintenance" : undefined;
+      return { health, operation, leaseExpiresAt: lease?.expiresAt, version: state.version, savedAt: state.savedAt,
+        nextMaintenance: state.nextMaintenance, lastMaintenance: state.lastMaintenance };
     });
   }
 
@@ -406,5 +430,8 @@ export class NativeCodexRunner extends WorkerEntrypoint<NativeCodexBindings> {
 
   async checkin(requestId: string, slot: number, leaseId: string, auth: string, sequence?: number) {
     return this.#pool().checkin(requestId, slot, leaseId, auth, sequence);
+  }
+  async returnStatus(requestId: string, slot: number, leaseId: string) {
+    return this.#pool().returnStatus(requestId, slot, leaseId);
   }
 }
