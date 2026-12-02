@@ -382,6 +382,45 @@ test("a configurable pool grants independent sessions concurrently and assigns t
   assert.equal(await pool.checkin(fallbackId, fallback.slot, fallback.leaseId, fallback.auth), true);
 });
 
+test("a queued request automatically reclaims a slot after the pool loses the check-in acknowledgement", { timeout: 20000 }, async (t) => {
+  const runtime = start(false, "first", undefined, true, 1);
+  t.after(() => runtime.dispose());
+  const owner = JSON.stringify(["https://team.cloudflareaccess.com", "owner"]);
+  const credential = (await runtime.getDurableObjectNamespace("NATIVE_CODEX")).getByName(owner);
+  const pool = (await runtime.getDurableObjectNamespace("NATIVE_CODEX_POOL")).getByName(owner);
+  assert.equal(await credential.startConsole(), "started");
+  await credential.finishEnrollment(nativeAuth(1));
+  assert.equal((await credential.consoleStatus()).state, "connected");
+
+  const firstId = crypto.randomUUID();
+  const nextId = crypto.randomUUID();
+  const first = await pool.waitForCredential(firstId);
+  assert.equal(first.kind, "granted");
+  assert.equal(await pool.returnStatus(firstId, first.slot, first.leaseId), "active");
+  let nextGrant;
+  const queued = pool.waitForCredential(nextId).then(grant => { nextGrant = grant; });
+  await pause(650);
+  assert.equal(nextGrant, undefined);
+
+  const rotated = first.auth.replace("synthetic-refresh-2", "synthetic-refresh-99");
+  assert.equal(await pool.checkpoint(firstId, first.slot, first.leaseId, 1, rotated), true);
+  assert.equal(await pool.checkin(firstId, first.slot, first.leaseId, first.auth, 0), false);
+  // The slot commits, but the call is interrupted before the pool can forget it.
+  assert.equal(await credential.checkin(first.leaseId, rotated, 1, firstId), true);
+  await queued;
+  assert.equal(nextGrant.kind, "granted");
+  assert.equal(nextGrant.slot, first.slot);
+  assert.match(nextGrant.auth, /synthetic-refresh-99/);
+  assert.notEqual(nextGrant.leaseId, first.leaseId);
+
+  // Validation for the new holder has already written its own credential receipt.
+  assert.equal(await pool.returnStatus(firstId, first.slot, first.leaseId), "returned");
+  assert.equal(await pool.returnStatus(nextId, first.slot, first.leaseId), "unknown");
+  assert.equal(await pool.checkin(firstId, first.slot, first.leaseId, rotated, 1), true);
+  assert.equal(await pool.returnStatus(nextId, nextGrant.slot, nextGrant.leaseId), "active");
+  assert.equal(await pool.checkin(nextId, nextGrant.slot, nextGrant.leaseId, nextGrant.auth), true);
+});
+
 test("the owner can start the native console and alarms save enrollment and maintain its session", async (t) => {
   const { publicKey, privateKey } = await generateKeyPair("RS256");
   const jwk = { ...await exportJWK(publicKey), kid: "native-console-fixture" };
