@@ -9,6 +9,8 @@ const enrollmentFailures = [
   "device_login_disabled", "timed_out", "provider_rejected", "connection_failed", "login_failed", "runner_unavailable", "cache_rejected", "exchange_failed",
 ] as const;
 type EnrollmentFailure = typeof enrollmentFailures[number];
+type SessionLossReason = "runner_lease_expired" | "validation_lease_expired" | "maintenance_lease_expired"
+  | "refresh_rejected" | "cache_rejected" | "maintenance_result_missing";
 
 interface NativeState {
   version: number;
@@ -17,6 +19,7 @@ interface NativeState {
   nextMaintenance?: number;
   lastMaintenance?: { at: number; ok: boolean };
   lastProbe?: { at: number; outcome: "verified" | "validation_failed" | "reauthorize" };
+  sessionLoss?: { at: number; reason: SessionLossReason };
   cache?: Envelope;
   enrollmentFailure?: EnrollmentFailure;
   lease?: { id: string; expiresAt: number; mode: Mode; managed?: boolean; requestId?: string; validationFor?: string };
@@ -85,6 +88,11 @@ export class NativeCodexCredential extends DurableObject<NativeEnvironment> {
     // give its pre-checkout copy to another runner on an ambiguous outcome.
     const expired: NativeState = {
       ...state, lease: undefined, cache: undefined, nextMaintenance: undefined,
+      sessionLoss: state.lease.mode === "enroll" ? state.sessionLoss : {
+        at: state.lease.expiresAt,
+        reason: !state.lease.managed ? "runner_lease_expired"
+          : state.lease.validationFor ? "validation_lease_expired" : "maintenance_lease_expired",
+      },
       enrollmentFailure: state.lease.managed && state.lease.mode === "enroll" ? "timed_out" : undefined,
     };
     await this.#store(expired);
@@ -261,7 +269,8 @@ export class NativeCodexCredential extends DurableObject<NativeEnvironment> {
       const operation: "task" | "validation" | "enrollment" | "maintenance" | undefined = lease?.requestId ? "task" : lease?.validationFor ? "validation"
         : lease?.mode === "enroll" ? "enrollment" : lease ? "maintenance" : undefined;
       return { health, operation, leaseExpiresAt: lease?.expiresAt, version: state.version, savedAt: state.savedAt,
-        nextMaintenance: state.nextMaintenance, lastMaintenance: state.lastMaintenance, lastProbe: state.lastProbe };
+        nextMaintenance: state.nextMaintenance, lastMaintenance: state.lastMaintenance, lastProbe: state.lastProbe,
+        sessionLoss: state.sessionLoss };
     });
   }
 
@@ -343,8 +352,9 @@ export class NativeCodexCredential extends DurableObject<NativeEnvironment> {
       return { state: "running", output: lease.mode === "enroll" ? payload.output : undefined } as const;
     }
     if (lease.mode === "run" && payload.state === "failed" && payload.reason === "refresh_rejected") {
+      const at = Date.now();
       await this.#store({ ...state, lease: undefined, cache: undefined, nextMaintenance: undefined,
-        lastProbe: { at: Date.now(), outcome: "reauthorize" } });
+        lastProbe: { at, outcome: "reauthorize" }, sessionLoss: { at, reason: "refresh_rejected" } });
       await this.stopNativeRunner().catch(() => undefined);
       return { state: "failed" } as const;
     }
@@ -366,6 +376,9 @@ export class NativeCodexCredential extends DurableObject<NativeEnvironment> {
     await this.#store({
       ...state, lease: undefined, nextMaintenance: undefined, enrollmentFailure,
       cache: lease.mode === "run" ? undefined : state.cache,
+      sessionLoss: lease.mode === "enroll" ? state.sessionLoss : {
+        at: Date.now(), reason: failure === "cache_rejected" ? "cache_rejected" : "maintenance_result_missing",
+      },
     });
     await this.stopNativeRunner().catch(() => undefined);
     return { state: "failed", reason: enrollmentFailure } as const;
