@@ -15,6 +15,22 @@ type RequestSlot = {
 export class NativeCodexPool extends DurableObject<NativeCodexBindings> {
   #pending: Promise<unknown> = Promise.resolve();
 
+  // A scheduling hint only. The normal exclusive checkout still validates the chosen session.
+  async latestAvailableCredentialAt(): Promise<number | null> {
+    if (this.env.NATIVE_CODEX_CONSOLE !== "enabled") return null;
+    const slots = Array.from({ length: nativeSessionLimit(this.env) }, (_, i) =>
+      nativeCredential(this.env, this.env.NATIVE_CODEX_OWNER_SUBJECT ?? "", i + 1)?.status());
+    const states = await Promise.allSettled(slots);
+    let latest = 0;
+    for (const state of states) {
+      if (state.status !== "fulfilled") continue;
+      const session = state.value;
+      if (session?.health === "connected" && session.lastProbe?.outcome !== "validation_failed" &&
+          Number.isSafeInteger(session.savedAt) && session.savedAt! > latest) latest = session.savedAt!;
+    }
+    return latest || null;
+  }
+
   async #exclusive<T>(action: () => Promise<T>): Promise<T> {
     const work = this.#pending.then(action);
     this.#pending = work.catch(() => undefined);

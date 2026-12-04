@@ -446,6 +446,7 @@ export class NativeCodexRunner extends WorkerEntrypoint<NativeCodexBindings> {
   }
 
   async waitForCredential(requestId: string, queueWaitMs?: number) { return this.#pool().waitForCredential(requestId, queueWaitMs); }
+  async latestAvailableCredentialAt() { return this.#pool().latestAvailableCredentialAt(); }
   async checkpoint(requestId: string, slot: number, leaseId: string, sequence: number, auth: string) {
     return this.#pool().checkpoint(requestId, slot, leaseId, sequence, auth);
   }

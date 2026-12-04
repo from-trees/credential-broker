@@ -356,7 +356,9 @@ test("a configurable pool grants independent sessions concurrently and assigns t
   const namespace = await runtime.getDurableObjectNamespace("NATIVE_CODEX_POOL");
   const pool = namespace.getByName(JSON.stringify(owner));
   const [firstId, secondId, queuedId] = Array.from({ length: 3 }, () => crypto.randomUUID());
+  assert.ok(await pool.latestAvailableCredentialAt() > 0);
   const [first, second] = await Promise.all([pool.waitForCredential(firstId), pool.waitForCredential(secondId)]);
+  assert.equal(await pool.latestAvailableCredentialAt(), null);
   assert.equal(first.kind, "granted");
   assert.equal(second.kind, "granted");
   assert.deepEqual([first.slot, second.slot].sort(), [1, 2]);
@@ -386,6 +388,7 @@ test("a configurable pool grants independent sessions concurrently and assigns t
   assert.equal(thirdLease.auth, second.auth);
   assert.equal(await pool.checkin(queuedId, thirdLease.slot, thirdLease.leaseId, thirdLease.auth), true);
   assert.equal(await pool.checkin(firstId, first.slot, first.leaseId, rotated, 1), true);
+  assert.ok(await pool.latestAvailableCredentialAt() > 0);
 
   const primary = slots.getByName(JSON.stringify(owner));
   await primary.failMaintenance(true);
