@@ -84,6 +84,22 @@ ${contents}
 
 const consolePath = "/v1/admin/native-console";
 function consoleUrl(slot: number) { return slot === 1 ? consolePath : consolePath + "?slot=" + slot; }
+const sessionLossDescriptions = {
+  runner_lease_expired: "The runner's lease expired before the broker confirmed the credential return.",
+  validation_lease_expired: "The checkout validation deadline passed before the broker received a final result.",
+  maintenance_lease_expired: "The scheduled refresh deadline passed before the broker received a final result.",
+  refresh_rejected: "The provider rejected the refresh credential.",
+  cache_rejected: "The broker could not accept the authorization returned by its validation or refresh process.",
+  maintenance_result_missing: "The validation or refresh process ended without returning usable authorization.",
+};
+function sessionLossDescription(loss?: { reason: keyof typeof sessionLossDescriptions; at: number }) {
+  if (!loss) return "";
+  const time = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/Los_Angeles", dateStyle: "medium", timeStyle: "long",
+  }).format(loss.at);
+  return "<p>" + sessionLossDescriptions[loss.reason] + " " + time + ".</p>";
+}
+
 function startForm(slot: number) {
   return '<form method="post" action="' + consoleUrl(slot) +
     '"><button>Run codex login --device-auth</button></form>';
@@ -207,7 +223,8 @@ export default class Broker extends WorkerEntrypoint<Env> {
             (session.health === "connected" ? (session.lastProbe?.outcome === "validation_failed"
               ? "<p>Last authorization check failed. The broker will validate again before checkout.</p>"
               : "<p>Codex authorization is saved.</p>") :
-             session.health === "reauthorize" ? "<p>Sign in again to use this session.</p>" + startForm(session.slot) :
+             session.health === "reauthorize" ? "<p>Sign in again to use this session.</p>" +
+               sessionLossDescription(session.sessionLoss) + startForm(session.slot) :
               session.health === "leased" && session.operation && session.leaseExpiresAt
                 ? "<p>" + operations[session.operation] + ".</p><p>Lease expires " +
                   new Intl.DateTimeFormat("en-US", { timeZone: "America/Los_Angeles", dateStyle: "medium", timeStyle: "long" })
