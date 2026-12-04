@@ -1,3 +1,4 @@
+import { refreshRejected } from "./health.mjs";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { constants } from "node:fs";
@@ -60,7 +61,7 @@ async function launch(current, auth) {
       ...commands[current.mode],
     ], {
       cwd: home, env: { PATH: process.env.PATH, HOME: home, CODEX_HOME: home, SSL_CERT_FILE: "/etc/ssl/certs/ca-certificates.crt", LANG: "C.UTF-8", TERM: "dumb" },
-      stdio: ["ignore", interactive ? "pipe" : "ignore", interactive ? "pipe" : "ignore"],
+      stdio: ["ignore", interactive ? "pipe" : "ignore", "pipe"],
       timeout: interactive ? 16 * 60_000 : 120_000, killSignal: "SIGKILL",
     });
     child.stdout?.setEncoding("utf8");
@@ -79,6 +80,11 @@ async function launch(current, auth) {
     });
     if (exit === null || (interactive && exit !== 0)) {
       current.result = { state: "failed", reason: interactive ? enrollmentFailure(stderr, exit) : undefined };
+    } else if (!interactive && exit !== 0 &&
+        refreshRejected(stderr)) {
+      // Forward a fixed category only. A timeout, a 401 by itself, and a
+      // transient service failure do not prove the refresh credential is dead.
+      current.result = { state: "failed", reason: "refresh_rejected" };
     } else {
       const cache = await readCache(join(home, "auth.json"));
       current.result = { state: "finished", auth: cache, ok: exit === 0 };

@@ -16,6 +16,7 @@ interface NativeState {
   savedAt?: number;
   nextMaintenance?: number;
   lastMaintenance?: { at: number; ok: boolean };
+  lastProbe?: { at: number; outcome: "verified" | "validation_failed" | "reauthorize" };
   cache?: Envelope;
   enrollmentFailure?: EnrollmentFailure;
   lease?: { id: string; expiresAt: number; mode: Mode; managed?: boolean; requestId?: string; validationFor?: string };
@@ -189,6 +190,8 @@ export class NativeCodexCredential extends DurableObject<NativeEnvironment> {
       ? { leaseId, requestId: state.lease.requestId, digest: hash } : state.lastTaskReturn;
     await this.#store({
       waiters: state.waiters, validation, version, identity, savedAt, cache, lastMaintenance, nextMaintenance,
+      lastProbe: maintenanceOk === undefined ? (state.lease?.mode === "enroll" ? undefined : state.lastProbe)
+        : { at: savedAt, outcome: maintenanceOk && (typeof expiry !== "number" || expiry * 1000 > savedAt) ? "verified" : "validation_failed" },
       lastCommit: { leaseId, digest: hash }, lastTaskReturn,
     });
     return true;
@@ -258,7 +261,7 @@ export class NativeCodexCredential extends DurableObject<NativeEnvironment> {
       const operation: "task" | "validation" | "enrollment" | "maintenance" | undefined = lease?.requestId ? "task" : lease?.validationFor ? "validation"
         : lease?.mode === "enroll" ? "enrollment" : lease ? "maintenance" : undefined;
       return { health, operation, leaseExpiresAt: lease?.expiresAt, version: state.version, savedAt: state.savedAt,
-        nextMaintenance: state.nextMaintenance, lastMaintenance: state.lastMaintenance };
+        nextMaintenance: state.nextMaintenance, lastMaintenance: state.lastMaintenance, lastProbe: state.lastProbe };
     });
   }
 
@@ -335,11 +338,17 @@ export class NativeCodexCredential extends DurableObject<NativeEnvironment> {
     if (!lease?.managed) return { state: "idle" } as const;
     const response = await this.nativeRunner(lease.id);
     if (!response.ok) return { state: "starting" } as const;
-    const payload = await response.json<{ state: string; output?: string; auth?: string; ok?: boolean; reason?: EnrollmentFailure }>();
+    const payload = await response.json<{ state: string; output?: string; auth?: string; ok?: boolean; reason?: EnrollmentFailure | "refresh_rejected" }>();
     if (payload.state === "running") {
       return { state: "running", output: lease.mode === "enroll" ? payload.output : undefined } as const;
     }
-    let failure = payload.reason && enrollmentFailures.includes(payload.reason) ? payload.reason : "login_failed";
+    if (lease.mode === "run" && payload.state === "failed" && payload.reason === "refresh_rejected") {
+      await this.#store({ ...state, lease: undefined, cache: undefined, nextMaintenance: undefined,
+        lastProbe: { at: Date.now(), outcome: "reauthorize" } });
+      await this.stopNativeRunner().catch(() => undefined);
+      return { state: "failed" } as const;
+    }
+    let failure = payload.reason && payload.reason !== "refresh_rejected" && enrollmentFailures.includes(payload.reason) ? payload.reason : "login_failed";
     if (payload.state === "finished" && typeof payload.auth === "string") {
       try {
         const saved = await this.#checkin(lease.id, payload.auth, lease.mode === "run" ? payload.ok === true : undefined);
