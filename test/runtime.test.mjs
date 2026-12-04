@@ -16,10 +16,16 @@ const { outputFiles: [worker] } = await build({
       export { default, NativeCodexPool } from "./src/index";
       import { NativeCodexCredential } from "./src/native-codex";
       export class NativeFixture extends NativeCodexCredential {
+        async prepareNativeRunner() { return !await this.ctx.storage.get("fixture-no-capacity"); }
+        async simulatePlacementFailure(enabled) { await this.ctx.storage.put("fixture-no-capacity", enabled); }
+        async loseNextValidationReply() { await this.ctx.storage.put("fixture-lose-post", true); }
+        async deliveries() { return (await this.ctx.storage.get("fixture-posts")) ?? 0; }
         async nativeRunner(leaseId, init) {
           if (init?.method === "POST") {
             const arguments_ = JSON.parse(init.body);
             await this.ctx.storage.put("fixture-runner", { leaseId, ...arguments_ });
+            await this.ctx.storage.put("fixture-posts", await this.deliveries() + 1);
+            if (await this.ctx.storage.delete("fixture-lose-post")) throw new Error("transport_lost");
             return new Response(null, { status: 202 });
           }
           const operation = await this.ctx.storage.get("fixture-runner");
@@ -301,6 +307,37 @@ test("native refresh survives a Worker restart and can be checked in only by the
     await runtime.dispose();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("validator placement failures retain the saved login and an accepted launch can be polled after a lost reply", async (t) => {
+  const runtime = start(false, "first", undefined, true);
+  t.after(() => runtime.dispose());
+  const account = (await runtime.getDurableObjectNamespace("NATIVE_CODEX")).getByName("placement");
+  const enrollment = await account.checkout("enroll");
+  assert.equal(await account.checkin(enrollment.leaseId, nativeAuth(1)), true);
+  await account.simulatePlacementFailure(true);
+  assert.equal((await account.waitForCredential(crypto.randomUUID())).kind, "validation_failed");
+  assert.deepEqual(await account.pendingCredentialRequests(), []);
+  await account.makeMaintenanceDue();
+  const deadline = Date.now() + 5000;
+  let waiting = await account.status();
+  while (waiting.nextMaintenance <= Date.now() && Date.now() < deadline) {
+    await pause(30);
+    waiting = await account.status();
+  }
+  assert.equal(waiting.health, "connected");
+  assert.equal(waiting.version, 1);
+  assert.equal(waiting.sessionLoss, undefined);
+  assert.ok(waiting.nextMaintenance > Date.now());
+  assert.equal(await account.deliveries(), 0);
+
+  await account.simulatePlacementFailure(false);
+  await account.loseNextValidationReply();
+  const grant = await account.waitForCredential(crypto.randomUUID());
+  assert.equal(grant.kind, "granted");
+  assert.equal(grant.auth, nativeAuth(2));
+  assert.equal(await account.deliveries(), 1);
+  assert.equal(await account.checkin(grant.leaseId, grant.auth), true);
 });
 
 test("concurrent credential requests wait in FIFO order for validated broker checkouts", async (t) => {
