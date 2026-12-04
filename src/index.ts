@@ -230,7 +230,9 @@ export default class Broker extends WorkerEntrypoint<Env> {
                   new Intl.DateTimeFormat("en-US", { timeZone: "America/Los_Angeles", dateStyle: "medium", timeStyle: "long" })
                     .format(session.leaseExpiresAt) + ".</p>" +
                   (session.operation === "enrollment" ? startForm(session.slot) : "") :
-              "<p>Start a separate Codex login for this session.</p>" + startForm(session.slot)) + "</div>").join("");
+              "<p>Start a separate Codex login for this session.</p>" + startForm(session.slot)) +
+            (session.lastResolvedLoss ? "<details><summary>Previous sign-in incident</summary>" +
+              sessionLossDescription(session.lastResolvedLoss) + "</details>" : "") + "</div>").join("");
         // The browser needs the same-origin form POST's Origin for the CSRF check.
         return reply(page(description), 200, "text/html; charset=utf-8", { referrerPolicy: "same-origin" });
       }
