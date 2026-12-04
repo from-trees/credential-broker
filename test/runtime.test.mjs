@@ -24,6 +24,9 @@ const { outputFiles: [worker] } = await build({
           }
           const operation = await this.ctx.storage.get("fixture-runner");
           if (!operation || operation.leaseId !== leaseId) return new Response(null, { status: 404 });
+          if (operation.mode === "maintain" && await this.ctx.storage.get("fixture-refresh-rejected")) {
+            return Response.json({ state: "failed", reason: "refresh_rejected" });
+          }
           if (operation.mode === "maintain") return Response.json({
             state: "finished", ok: !await this.ctx.storage.get("fixture-maintenance-failed"),
             auth: operation.auth.replaceAll("-1", "-2"),
@@ -43,6 +46,7 @@ const { outputFiles: [worker] } = await build({
         async failEnrollment(enabled) {
           await this.ctx.storage.put("fixture-enrollment-failed", enabled);
         }
+        rejectRefresh() { return this.ctx.storage.put("fixture-refresh-rejected", true); }
         finishEnrollment(auth) { return this.ctx.storage.put("fixture-auth", auth); }
         async makeMaintenanceDue() {
           const record = await this.ctx.storage.get("native-codex");
@@ -384,7 +388,20 @@ test("a configurable pool grants independent sessions concurrently and assigns t
   const fallback = await pool.waitForCredential(fallbackId);
   assert.equal(fallback.kind, "granted");
   assert.equal(fallback.slot, 2);
+  assert.equal((await primary.status()).lastProbe.outcome, "validation_failed");
+  const secondary = slots.getByName(JSON.stringify([...owner, 2]));
+  assert.equal((await secondary.status()).lastProbe.outcome, "verified");
   assert.equal(await pool.checkin(fallbackId, fallback.slot, fallback.leaseId, fallback.auth), true);
+  await primary.rejectRefresh();
+  await secondary.rejectRefresh();
+  assert.equal((await pool.waitForCredential(crypto.randomUUID())).kind, "reauthorize");
+  for (const credential of [primary, secondary]) {
+    const status = await credential.status();
+    assert.equal(status.health, "reauthorize");
+    assert.equal(status.lastProbe.outcome, "reauthorize");
+    assert.ok(Number.isFinite(status.lastProbe.at));
+    assert.ok(!JSON.stringify(status).includes("synthetic-refresh"));
+  }
 });
 
 test("a queued request automatically reclaims a slot after the pool loses the check-in acknowledgement", { timeout: 20000 }, async (t) => {
@@ -445,6 +462,7 @@ test("the owner can start the native console and alarms save enrollment and main
   assert.equal(accounts.headers.get("Referrer-Policy"), "same-origin");
   const pageWithSessions = await runtime.dispatchFetch(admin + "/", { headers });
   const sessionsHtml = await pageWithSessions.text();
+  assert.match(sessionsHtml, /All configured sessions need sign-in/);
   assert.match(sessionsHtml, /native-console\?slot=3/);
   assert.doesNotMatch(sessionsHtml, /native-console\?slot=4/);
   assert.equal((await runtime.dispatchFetch(consoleUrl + "?slot=4", { headers })).status, 404);
@@ -537,4 +555,14 @@ test("the owner can start the native console and alarms save enrollment and main
   assert.ok(maintained.nextMaintenance > Date.now());
   const status = await runtime.dispatchFetch(admin + "/v1/admin/status", { headers });
   assert.doesNotMatch(await status.text(), /synthetic-refresh|synthetic-access|Native device prompt/);
+});
+
+test("maintenance classifies only explicit refresh rejection codes as requiring sign-in", async () => {
+  const { refreshRejected } = await import("../runtime/native-console/health.mjs");
+  for (const code of ["refresh_token_expired", "refresh_token_revoked", "refresh_token_reused"]) {
+    assert.equal(refreshRejected(JSON.stringify({ error: { code } })), true);
+  }
+  for (const diagnostic of ["401 unauthorized", "access token expired", "refresh_token_expired_test", "429", "connection reset", ""]) {
+    assert.equal(refreshRejected(diagnostic), false);
+  }
 });

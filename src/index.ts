@@ -200,9 +200,14 @@ export default class Broker extends WorkerEntrypoint<Env> {
       if (url.pathname === "/") {
         const operations = { task: "Checked out by an execution runner", validation: "Validating authorization",
           enrollment: "Signing in", maintenance: "Refreshing authorization" };
+        const signInNeeded = sessions.length > 0 && sessions.every(session => session.health === "reauthorize" || session.health === "unconnected");
         const description = !enabled ? "<p>The cloud Codex console is unavailable.</p>" :
+          (signInNeeded ? "<p>All configured sessions need sign-in before work can start.</p>" : "") +
           sessions.map((session) => '<div class="codex-session"><h3>Session ' + session.slot + '</h3>' +
-            (session.health === "connected" ? "<p>Codex authorization is saved.</p>" :
+            (session.health === "connected" ? (session.lastProbe?.outcome === "validation_failed"
+              ? "<p>Last authorization check failed. The broker will validate again before checkout.</p>"
+              : "<p>Codex authorization is saved.</p>") :
+             session.health === "reauthorize" ? "<p>Sign in again to use this session.</p>" + startForm(session.slot) :
               session.health === "leased" && session.operation && session.leaseExpiresAt
                 ? "<p>" + operations[session.operation] + ".</p><p>Lease expires " +
                   new Intl.DateTimeFormat("en-US", { timeZone: "America/Los_Angeles", dateStyle: "medium", timeStyle: "long" })
