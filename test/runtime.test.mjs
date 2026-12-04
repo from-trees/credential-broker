@@ -361,6 +361,11 @@ test("a configurable pool grants independent sessions concurrently and assigns t
   assert.equal(await pool.checkin(firstId, first.slot, first.leaseId, first.auth, 1), false);
   const stillLeased = slots.getByName(JSON.stringify(first.slot === 1 ? owner : [...owner, first.slot]));
   assert.equal((await stillLeased.status()).health, "leased");
+  const boundedId = crypto.randomUUID();
+  assert.equal((await pool.waitForCredential(boundedId, 50)).kind, "busy");
+  assert.equal(await pool.returnStatus(firstId, first.slot, first.leaseId), "active");
+  assert.equal((await pool.waitForCredential(firstId, 0)).leaseId, first.leaseId);
+  await assert.rejects(pool.waitForCredential(boundedId, -1));
   let thirdLease;
   const queued = (async () => { thirdLease = await pool.waitForCredential(queuedId); })();
   await pause(650);
