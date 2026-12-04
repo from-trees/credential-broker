@@ -11,6 +11,7 @@ const enrollmentFailures = [
 type EnrollmentFailure = typeof enrollmentFailures[number];
 type SessionLossReason = "runner_lease_expired" | "validation_lease_expired" | "maintenance_lease_expired"
   | "refresh_rejected" | "cache_rejected" | "maintenance_result_missing";
+type SessionLoss = { at: number; reason: SessionLossReason; requestId?: string };
 
 interface NativeState {
   version: number;
@@ -19,7 +20,8 @@ interface NativeState {
   nextMaintenance?: number;
   lastMaintenance?: { at: number; ok: boolean };
   lastProbe?: { at: number; outcome: "verified" | "validation_failed" | "reauthorize" };
-  sessionLoss?: { at: number; reason: SessionLossReason };
+  sessionLoss?: SessionLoss;
+  lastResolvedLoss?: SessionLoss & { restoredAt: number };
   cache?: Envelope;
   enrollmentFailure?: EnrollmentFailure;
   lease?: { id: string; expiresAt: number; mode: Mode; managed?: boolean; requestId?: string; validationFor?: string };
@@ -90,6 +92,7 @@ export class NativeCodexCredential extends DurableObject<NativeEnvironment> {
       ...state, lease: undefined, cache: undefined, nextMaintenance: undefined,
       sessionLoss: state.lease.mode === "enroll" ? state.sessionLoss : {
         at: state.lease.expiresAt,
+        requestId: state.lease.requestId ?? state.lease.validationFor,
         reason: !state.lease.managed ? "runner_lease_expired"
           : state.lease.validationFor ? "validation_lease_expired" : "maintenance_lease_expired",
       },
@@ -157,7 +160,10 @@ export class NativeCodexCredential extends DurableObject<NativeEnvironment> {
           return { kind: "validation_failed" } as const;
         }
         try {
-          await this.#startManaged("run", requestId);
+          if (await this.#startManaged("run", requestId) === "runner_unavailable") {
+            await this.#store({ ...state, waiters: waiters.slice(1) });
+            return { kind: "validation_failed" } as const;
+          }
         } catch {
           // An uncertain validation may have rotated the token. The persisted
           // operation and its alarm own recovery, so never issue the old cache.
@@ -198,6 +204,8 @@ export class NativeCodexCredential extends DurableObject<NativeEnvironment> {
       ? { leaseId, requestId: state.lease.requestId, digest: hash } : state.lastTaskReturn;
     await this.#store({
       waiters: state.waiters, validation, version, identity, savedAt, cache, lastMaintenance, nextMaintenance,
+      lastResolvedLoss: state.lease?.mode === "enroll" && state.sessionLoss
+        ? { ...state.sessionLoss, restoredAt: savedAt } : state.lastResolvedLoss,
       lastProbe: maintenanceOk === undefined ? (state.lease?.mode === "enroll" ? undefined : state.lastProbe)
         : { at: savedAt, outcome: maintenanceOk && (typeof expiry !== "number" || expiry * 1000 > savedAt) ? "verified" : "validation_failed" },
       lastCommit: { leaseId, digest: hash }, lastTaskReturn,
@@ -270,25 +278,13 @@ export class NativeCodexCredential extends DurableObject<NativeEnvironment> {
         : lease?.mode === "enroll" ? "enrollment" : lease ? "maintenance" : undefined;
       return { health, operation, leaseExpiresAt: lease?.expiresAt, version: state.version, savedAt: state.savedAt,
         nextMaintenance: state.nextMaintenance, lastMaintenance: state.lastMaintenance, lastProbe: state.lastProbe,
-        sessionLoss: state.sessionLoss };
+        sessionLoss: state.sessionLoss, lastResolvedLoss: state.lastResolvedLoss };
     });
   }
 
-  protected async nativeRunner(leaseId: string, init?: RequestInit) {
+  protected async prepareNativeRunner() {
     const runner = this.ctx.container;
-    if (!runner) throw new Error("native_runner_unavailable");
-    const request = {
-      ...init, headers: { "x-native-lease": leaseId, "Content-Type": "application/json" },
-    };
-    if (init?.method !== "POST") {
-      if (!runner.running) throw new Error("native_runner_unavailable");
-      return runner.getTcpPort(8080).fetch("http://runner/session", {
-        ...request, signal: AbortSignal.timeout(5000),
-      });
-    }
-
-    // A recent shutdown or rollout can temporarily prevent allocation.
-    // Repeated requests use the same lease, including after a lost response.
+    if (!runner) return false;
     const deadline = Date.now() + 60_000;
     let retryDelay = 300;
     while (Date.now() < deadline) {
@@ -297,20 +293,30 @@ export class NativeCodexCredential extends DurableObject<NativeEnvironment> {
           runner.start({ enableInternet: true });
           await runner.setInactivityTimeout(90_000);
         }
-        const port = runner.getTcpPort(8080);
-        const response = await port.fetch("http://runner/session", {
-          ...request, signal: AbortSignal.timeout(Math.min(5000, deadline - Date.now())),
+        const response = await runner.getTcpPort(8080).fetch("http://runner/ready", {
+          signal: AbortSignal.timeout(Math.min(5000, Math.max(1, deadline - Date.now()))),
         });
-        if (response.status === 202 || response.status === 400 || response.status === 403) return response;
-        await response.body?.cancel();
+        if (response.ok && (await response.json<{ ready?: boolean }>()).ready === true) return true;
+        await response.body?.cancel().catch(() => undefined);
       } catch {
-        // Allocation and port readiness can both fail while the runner starts.
+        // A deployment or placement limit can keep the container from answering.
       }
       const remaining = deadline - Date.now();
       if (remaining > 0) await scheduler.wait(Math.min(retryDelay, remaining));
       retryDelay = Math.min(retryDelay * 2, 2000);
     }
-    throw new Error("native_runner_unavailable");
+    return false;
+  }
+
+  protected async nativeRunner(leaseId: string, init?: RequestInit) {
+    const runner = this.ctx.container;
+    if (!runner?.running) throw new Error("native_runner_unavailable");
+    // An uncertain POST can already have rotated the cache. Only poll that
+    // lease afterwards, including when the container disappears.
+    return runner.getTcpPort(8080).fetch("http://runner/session", {
+      ...init, headers: { "x-native-lease": leaseId, "Content-Type": "application/json" },
+      signal: AbortSignal.timeout(5000),
+    });
   }
 
   protected async stopNativeRunner() {
@@ -318,8 +324,10 @@ export class NativeCodexCredential extends DurableObject<NativeEnvironment> {
   }
 
   async #startManaged(mode: Mode, validationFor?: string) {
+    if (mode === "run" && !await this.prepareNativeRunner()) return "runner_unavailable";
     const lease = await this.#checkout(mode, true, undefined, validationFor);
     if (lease.kind !== "granted") return lease.kind;
+    if (mode === "enroll" && !await this.prepareNativeRunner()) throw new Error("native_runner_unavailable");
     const response = await this.nativeRunner(lease.leaseId, {
       method: "POST", body: JSON.stringify({ mode: mode === "enroll" ? "enroll" : "maintain", auth: lease.auth }),
     });
@@ -354,7 +362,8 @@ export class NativeCodexCredential extends DurableObject<NativeEnvironment> {
     if (lease.mode === "run" && payload.state === "failed" && payload.reason === "refresh_rejected") {
       const at = Date.now();
       await this.#store({ ...state, lease: undefined, cache: undefined, nextMaintenance: undefined,
-        lastProbe: { at, outcome: "reauthorize" }, sessionLoss: { at, reason: "refresh_rejected" } });
+        lastProbe: { at, outcome: "reauthorize" },
+        sessionLoss: { at, reason: "refresh_rejected", ...(lease.validationFor ? { requestId: lease.validationFor } : {}) } });
       await this.stopNativeRunner().catch(() => undefined);
       return { state: "failed" } as const;
     }
@@ -378,6 +387,7 @@ export class NativeCodexCredential extends DurableObject<NativeEnvironment> {
       cache: lease.mode === "run" ? undefined : state.cache,
       sessionLoss: lease.mode === "enroll" ? state.sessionLoss : {
         at: Date.now(), reason: failure === "cache_rejected" ? "cache_rejected" : "maintenance_result_missing",
+        requestId: lease.validationFor,
       },
     });
     await this.stopNativeRunner().catch(() => undefined);
@@ -407,7 +417,11 @@ export class NativeCodexCredential extends DurableObject<NativeEnvironment> {
         }
       } else if (state.cache && !state.lease && state.nextMaintenance &&
         state.nextMaintenance <= Date.now() && this.env.NATIVE_CODEX_CONSOLE === "enabled") {
-        try { await this.#startManaged("run"); }
+        try {
+          if (await this.#startManaged("run") === "runner_unavailable") {
+            await this.#store({ ...state, nextMaintenance: Date.now() + 5 * 60_000 });
+          }
+        }
         catch { /* The persisted lease lets the alarm recover an interrupted launch. */ }
       }
     });
