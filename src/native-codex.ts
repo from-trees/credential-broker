@@ -432,7 +432,7 @@ export class NativeCodexRunner extends WorkerEntrypoint<NativeCodexBindings> {
     return this.env.NATIVE_CODEX_POOL.getByName(JSON.stringify([this.env.ACCESS_ISSUER, this.env.NATIVE_CODEX_OWNER_SUBJECT]));
   }
 
-  async waitForCredential(requestId: string) { return this.#pool().waitForCredential(requestId); }
+  async waitForCredential(requestId: string, queueWaitMs?: number) { return this.#pool().waitForCredential(requestId, queueWaitMs); }
   async checkpoint(requestId: string, slot: number, leaseId: string, sequence: number, auth: string) {
     return this.#pool().checkpoint(requestId, slot, leaseId, sequence, auth);
   }

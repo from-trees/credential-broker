@@ -21,7 +21,7 @@ export class NativeCodexPool extends DurableObject<NativeCodexBindings> {
     return work;
   }
 
-  async #reserve(id: string) {
+  async #reserve(id: string, deadline: number) {
     return this.#exclusive(async () => {
       const now = Date.now();
       const limit = nativeSessionLimit(this.env);
@@ -37,7 +37,7 @@ export class NativeCodexPool extends DurableObject<NativeCodexBindings> {
         requests.push(request);
       } else if (now - request.seenAt >= 15_000) request.seenAt = now;
 
-      let result: { kind: "waiting" | FailedCheckout } | { kind: "reserved"; slot: number } = { kind: "waiting" };
+      let result: { kind: "waiting" | "busy" | FailedCheckout } | { kind: "reserved"; slot: number } = { kind: "waiting" };
       if (requests.find((entry) => entry.slot === undefined) === request) {
         const slots = await Promise.all(Array.from({ length: limit }, async (_, index) => {
           const slot = index + 1;
@@ -76,6 +76,12 @@ export class NativeCodexPool extends DurableObject<NativeCodexBindings> {
           result = { kind: request.lastFailure ?? "reauthorize" };
         }
       }
+      // Only withdraw an unassigned waiter. A reserved request must finish
+      // validation or replay its grant even when the caller's queue budget expires.
+      if (result.kind === "waiting" && Date.now() >= deadline) {
+        requests.splice(requests.indexOf(request), 1);
+        result = { kind: "busy" };
+      }
       if (before !== JSON.stringify(requests)) {
         await this.ctx.storage.put("requests", requests);
       }
@@ -97,13 +103,17 @@ export class NativeCodexPool extends DurableObject<NativeCodexBindings> {
     });
   }
 
-  async waitForCredential(requestId: string) {
+  async waitForCredential(requestId: string, queueWaitMs?: number) {
     if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(requestId)) {
       throw new Error("invalid_credential_request");
     }
+    if (queueWaitMs !== undefined && (!Number.isSafeInteger(queueWaitMs) || queueWaitMs < 0 || queueWaitMs > 120_000)) {
+      throw new Error("invalid_queue_wait");
+    }
+    const deadline = queueWaitMs === undefined ? Infinity : Date.now() + queueWaitMs;
     while (true) {
-      const reservation = await this.#reserve(requestId);
-      if (reservation.kind === "reauthorize" || reservation.kind === "validation_failed") return reservation;
+      const reservation = await this.#reserve(requestId, deadline);
+      if (reservation.kind === "busy" || reservation.kind === "reauthorize" || reservation.kind === "validation_failed") return reservation;
       if (reservation.kind === "reserved") {
         const credential = nativeCredential(this.env, this.env.NATIVE_CODEX_OWNER_SUBJECT ?? "", reservation.slot);
         const result = await credential?.waitForCredential(requestId) ?? { kind: "reauthorize" } as const;
