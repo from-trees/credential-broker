@@ -291,6 +291,12 @@ test("native refresh survives a Worker restart and can be checked in only by the
     const renewed = await account.checkout("enroll");
     assert.equal(await account.checkin(renewed.leaseId, nativeAuth(4)), true);
     assert.equal((await account.status()).sessionLoss, undefined);
+    const restored = (await account.status()).lastResolvedLoss;
+    assert.equal(restored.reason, "runner_lease_expired");
+    assert.ok(restored.restoredAt >= restored.at);
+    const next = await account.checkout("run");
+    assert.equal(await account.checkin(next.leaseId, nativeAuth(4)), true);
+    assert.deepEqual((await account.status()).lastResolvedLoss, restored);
   } finally {
     await runtime.dispose();
     await rm(dir, { recursive: true, force: true });
@@ -399,12 +405,13 @@ test("a configurable pool grants independent sessions concurrently and assigns t
   assert.equal(await pool.checkin(fallbackId, fallback.slot, fallback.leaseId, fallback.auth), true);
   await primary.rejectRefresh();
   await secondary.rejectRefresh();
-  assert.equal((await pool.waitForCredential(crypto.randomUUID())).kind, "reauthorize");
+  const rejectedRequest = crypto.randomUUID();
+  assert.equal((await pool.waitForCredential(rejectedRequest)).kind, "reauthorize");
   for (const credential of [primary, secondary]) {
     const status = await credential.status();
     assert.equal(status.health, "reauthorize");
     assert.equal(status.lastProbe.outcome, "reauthorize");
-    assert.deepEqual(status.sessionLoss, { reason: "refresh_rejected", at: status.lastProbe.at });
+    assert.deepEqual(status.sessionLoss, { reason: "refresh_rejected", at: status.lastProbe.at, requestId: rejectedRequest });
     assert.ok(Number.isFinite(status.lastProbe.at));
     assert.ok(!JSON.stringify(status).includes("synthetic-refresh"));
   }
@@ -571,6 +578,14 @@ test("the owner can start the native console and alarms save enrollment and main
   assert.equal(await native.startConsole(), "started");
   assert.equal((await native.consoleStatus()).state, "failed");
   assert.equal((await native.status()).sessionLoss.reason, "runner_lease_expired");
+  await native.failEnrollment(false);
+  assert.equal(await native.startConsole(), "started");
+  await native.finishEnrollment(nativeAuth(3));
+  assert.equal((await native.consoleStatus()).state, "connected");
+  const restoredHtml = await (await runtime.dispatchFetch(admin + "/", { headers })).text();
+  assert.match(restoredHtml, /Previous sign-in incident/);
+  assert.match(restoredHtml, /runner's lease expired before the broker confirmed the credential return/);
+  assert.doesNotMatch(restoredHtml, /synthetic-refresh|synthetic-access/);
 });
 
 test("maintenance classifies only explicit refresh rejection codes as requiring sign-in", async () => {
