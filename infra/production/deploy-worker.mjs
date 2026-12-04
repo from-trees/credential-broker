@@ -76,6 +76,8 @@ if (keyring) {
     class_name: "NativeCodexCredential", image: resolve("runtime/native-console/Dockerfile"),
     image_build_context: resolve("runtime/native-console"),
     instance_type: "basic", max_instances: sessionLimit, ssh: { enabled: false },
+    // Managed logins and native credential refreshes have a 20-minute lease.
+    rollout_active_grace_period: 22 * 60,
   }];
 }
 
