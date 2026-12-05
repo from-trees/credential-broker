@@ -16,6 +16,8 @@ const { outputFiles: [worker] } = await build({
       export { default, NativeCodexPool } from "./src/index";
       import { NativeCodexCredential } from "./src/native-codex";
       export class NativeFixture extends NativeCodexCredential {
+        shortenTaskLeases() { this.shortTaskLeases = true; }
+        leaseDuration(queued) { return queued && this.shortTaskLeases ? 2000 : super.leaseDuration(queued); }
         async prepareNativeRunner() { return !await this.ctx.storage.get("fixture-no-capacity"); }
         async simulatePlacementFailure(enabled) { await this.ctx.storage.put("fixture-no-capacity", enabled); }
         async loseNextValidationReply() { await this.ctx.storage.put("fixture-lose-post", true); }
@@ -33,6 +35,9 @@ const { outputFiles: [worker] } = await build({
           if (operation.mode === "maintain" && await this.ctx.storage.get("fixture-refresh-rejected")) {
             return Response.json({ state: "failed", reason: "refresh_rejected" });
           }
+          if (operation.mode === "maintain" && await this.ctx.storage.get("fixture-missing-result")) {
+            return Response.json({ state: "failed" });
+          }
           if (operation.mode === "maintain") return Response.json({
             state: "finished", ok: !await this.ctx.storage.get("fixture-maintenance-failed"),
             auth: operation.auth.replaceAll("-1", "-2"),
@@ -46,6 +51,7 @@ const { outputFiles: [worker] } = await build({
           });
         }
         async stopNativeRunner() { await this.ctx.storage.delete("fixture-runner"); }
+        simulateMissingResult(enabled) { return this.ctx.storage.put("fixture-missing-result", enabled); }
         async failMaintenance(enabled) {
           await this.ctx.storage.put("fixture-maintenance-failed", enabled);
         }
@@ -250,6 +256,96 @@ function nativeAuth(version, subject = "synthetic-user") {
   } });
 }
 
+async function untilStatus(account, matches) {
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline) {
+    const status = await account.status();
+    if (matches(status)) return status;
+    await pause(40);
+  }
+  assert.fail("Timed out waiting for native credential status");
+}
+
+test("expired task leases verify the latest checkpoint and withhold it through inconclusive checks", async (t) => {
+  const runtime = start(false, "first", undefined, true, 1);
+  t.after(() => runtime.dispose());
+  const slotName = JSON.stringify(["https://team.cloudflareaccess.com", "owner"]);
+  const account = (await runtime.getDurableObjectNamespace("NATIVE_CODEX")).getByName(slotName);
+  const pool = (await runtime.getDurableObjectNamespace("NATIVE_CODEX_POOL")).getByName(slotName);
+  const enrollment = await account.checkout("enroll");
+  await account.checkin(enrollment.leaseId, nativeAuth(1));
+  await account.shortenTaskLeases();
+  const requestId = crypto.randomUUID();
+  const lease = await pool.waitForCredential(requestId);
+  const checkpoint = nativeAuth(3);
+  assert.equal(await pool.checkpoint(requestId, 1, lease.leaseId, 1, checkpoint), true);
+  await account.simulatePlacementFailure(true);
+  const pending = await untilStatus(account, state => state.health === "verifying" && state.nextMaintenance > Date.now());
+  assert.equal(pending.pendingVerification.requestId, requestId);
+  assert.equal(await pool.returnStatus(requestId, 1, lease.leaseId), "unknown");
+  assert.equal(await pool.checkin(requestId, 1, lease.leaseId, lease.auth, 2), false);
+  assert.equal(await pool.checkpoint(requestId, 1, lease.leaseId, 2, lease.auth), false);
+  assert.equal((await account.checkout("run")).kind, "busy");
+  assert.equal(await pool.latestAvailableCredentialAt(), null);
+  assert.equal((await pool.waitForCredential(crypto.randomUUID(), 0)).kind, "busy");
+
+  await account.simulatePlacementFailure(false);
+  await account.simulateMissingResult(true);
+  await account.makeMaintenanceDue();
+  await untilStatus(account, state => state.health === "verifying" && state.lastProbe?.outcome === "validation_failed");
+  const missingResultAt = (await account.status()).lastProbe.at;
+  await account.simulateMissingResult(false);
+  await account.failMaintenance(true);
+  await account.makeMaintenanceDue();
+  await untilStatus(account, state => state.health === "verifying" && state.lastProbe?.at > missingResultAt);
+  assert.equal((await account.checkout("run")).kind, "busy");
+  await account.failMaintenance(false);
+  await account.makeMaintenanceDue();
+  const recovered = await untilStatus(account, state => state.health === "connected");
+  assert.equal(recovered.lastProbe.outcome, "verified");
+  assert.equal(recovered.lastResolvedLoss.requestId, requestId);
+  assert.ok(await pool.latestAvailableCredentialAt() > 0);
+  const nextId = crypto.randomUUID();
+  const next = await pool.waitForCredential(nextId, 0);
+  assert.equal(next.kind, "granted");
+  assert.equal(next.auth, checkpoint);
+  assert.equal(await pool.returnStatus(requestId, 1, lease.leaseId), "unknown");
+
+  await account.rejectRefresh();
+  const rejected = await untilStatus(account, state => state.health === "reauthorize");
+  assert.equal(rejected.sessionLoss.reason, "refresh_rejected");
+  assert.equal(rejected.pendingVerification, undefined);
+  assert.equal(rejected.sessionLoss.requestId, nextId);
+  assert.equal((await account.checkout("run")).kind, "reauthorize");
+  const renewed = await account.checkout("enroll");
+  assert.equal(await account.checkin(renewed.leaseId, nativeAuth(4)), true);
+  assert.equal((await account.status()).lastResolvedLoss.reason, "refresh_rejected");
+  assert.equal(await account.checkin(next.leaseId, next.auth), false);
+});
+
+test("a validation lease timeout preserves the enrollment for an independent retry", async (t) => {
+  const runtime = start(false, "first", undefined, true);
+  t.after(() => runtime.dispose());
+  const account = (await runtime.getDurableObjectNamespace("NATIVE_CODEX")).getByName("validator-timeout");
+  const enrollment = await account.checkout("enroll");
+  await account.checkin(enrollment.leaseId, nativeAuth(1));
+  const requestId = crypto.randomUUID();
+  await account.loseNextValidationReply();
+  const waiting = account.waitForCredential(requestId);
+  await untilStatus(account, state => state.operation === "validation");
+  await account.expire();
+  assert.equal((await waiting).kind, "validation_failed");
+  const pending = await account.status();
+  assert.equal(pending.health, "verifying");
+  assert.equal(pending.pendingVerification.reason, "validation_lease_expired");
+  assert.equal(pending.pendingVerification.requestId, requestId);
+  assert.equal((await account.checkout("run")).kind, "busy");
+  await account.makeMaintenanceDue();
+  const restored = await untilStatus(account, state => state.health === "connected");
+  assert.equal(restored.lastProbe.outcome, "verified");
+  assert.equal((await account.checkout("run")).auth, nativeAuth(2));
+});
+
 test("native refresh survives a Worker restart and can be checked in only by the lease holder", async () => {
   const dir = await mkdtemp(join(tmpdir(), "broker-native-state-"));
   let runtime = start(dir);
@@ -291,18 +387,17 @@ test("native refresh survives a Worker restart and can be checked in only by the
     assert.equal((await account.checkout("run")).auth, nativeAuth(3));
     await account.expire();
     const expired = await account.status();
-    assert.equal(expired.health, "reauthorize");
-    assert.equal(expired.sessionLoss.reason, "runner_lease_expired");
-    assert.equal((await account.checkout("run")).kind, "reauthorize");
-    const renewed = await account.checkout("enroll");
-    assert.equal(await account.checkin(renewed.leaseId, nativeAuth(4)), true);
-    assert.equal((await account.status()).sessionLoss, undefined);
-    const restored = (await account.status()).lastResolvedLoss;
-    assert.equal(restored.reason, "runner_lease_expired");
-    assert.ok(restored.restoredAt >= restored.at);
-    const next = await account.checkout("run");
-    assert.equal(await account.checkin(next.leaseId, nativeAuth(4)), true);
-    assert.deepEqual((await account.status()).lastResolvedLoss, restored);
+    assert.equal(expired.health, "verifying");
+    assert.equal(expired.pendingVerification.reason, "runner_lease_expired");
+    assert.equal((await account.checkout("run")).kind, "busy");
+    await runtime.dispose();
+    runtime = start(dir, "second", undefined, true);
+    account = await native();
+    const restored = await untilStatus(account, state => state.health === "connected");
+    assert.equal(restored.lastProbe.outcome, "verified");
+    assert.equal(restored.lastResolvedLoss.reason, "runner_lease_expired");
+    assert.equal(restored.pendingVerification, undefined);
+    assert.equal((await account.checkout("run")).auth, nativeAuth(3));
   } finally {
     await runtime.dispose();
     await rm(dir, { recursive: true, force: true });
@@ -614,16 +709,11 @@ test("the owner can start the native console and alarms save enrollment and main
   const expiredHtml = await expiredPage.text();
   assert.match(expiredHtml, /runner's lease expired before the broker confirmed the credential return/);
   assert.doesNotMatch(expiredHtml, /provider rejected the refresh credential|synthetic-refresh|synthetic-access/);
-  await native.failEnrollment(true);
-  assert.equal(await native.startConsole(), "started");
-  assert.equal((await native.consoleStatus()).state, "failed");
-  assert.equal((await native.status()).sessionLoss.reason, "runner_lease_expired");
-  await native.failEnrollment(false);
-  assert.equal(await native.startConsole(), "started");
-  await native.finishEnrollment(nativeAuth(3));
-  assert.equal((await native.consoleStatus()).state, "connected");
+  assert.match(expiredHtml, /verifying the saved authorization/);
+  assert.doesNotMatch(expiredHtml, /Sign in again to use this session|All configured sessions need sign-in/);
+  await untilStatus(native, state => state.health === "connected");
   const restoredHtml = await (await runtime.dispatchFetch(admin + "/", { headers })).text();
-  assert.match(restoredHtml, /Previous sign-in incident/);
+  assert.match(restoredHtml, /Previous session incident/);
   assert.match(restoredHtml, /runner's lease expired before the broker confirmed the credential return/);
   assert.doesNotMatch(restoredHtml, /synthetic-refresh|synthetic-access/);
 });

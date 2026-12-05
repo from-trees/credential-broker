@@ -152,6 +152,7 @@ async function poll() {
     if (!response.ok) throw new Error("status_unavailable");
     const session = await response.json();
     showPrompt(session.state === "running" ? (session.output ?? "") : "");
+    if (session.state === "verifying") statusLine.textContent = "The broker is verifying the saved authorization.";
     if (session.state === "running") statusLine.textContent = "Native Codex is running.";
     if (session.state === "connected" || session.state === "failed" || session.state === "idle") {
       statusLine.textContent = session.state === "connected"
@@ -220,7 +221,9 @@ export default class Broker extends WorkerEntrypoint<Env> {
         const description = !enabled ? "<p>The cloud Codex console is unavailable.</p>" :
           (signInNeeded ? "<p>All configured sessions need sign-in before work can start.</p>" : "") +
           sessions.map((session) => '<div class="codex-session"><h3>Session ' + session.slot + '</h3>' +
-            (session.health === "connected" ? (session.lastProbe?.outcome === "validation_failed"
+            (session.pendingVerification ? sessionLossDescription(session.pendingVerification) +
+              "<p>The broker is verifying the saved authorization before this session can serve another task.</p>" :
+             session.health === "connected" ? (session.lastProbe?.outcome === "validation_failed"
               ? "<p>Last authorization check failed. The broker will validate again before checkout.</p>"
               : "<p>Codex authorization is saved.</p>") :
              session.health === "reauthorize" ? "<p>Sign in again to use this session.</p>" +
@@ -231,7 +234,7 @@ export default class Broker extends WorkerEntrypoint<Env> {
                     .format(session.leaseExpiresAt) + ".</p>" +
                   (session.operation === "enrollment" ? startForm(session.slot) : "") :
               "<p>Start a separate Codex login for this session.</p>" + startForm(session.slot)) +
-            (session.lastResolvedLoss ? "<details><summary>Previous sign-in incident</summary>" +
+            (session.lastResolvedLoss ? "<details><summary>Previous session incident</summary>" +
               sessionLossDescription(session.lastResolvedLoss) + "</details>" : "") + "</div>").join("");
         // The browser needs the same-origin form POST's Origin for the CSRF check.
         return reply(page(description), 200, "text/html; charset=utf-8", { referrerPolicy: "same-origin" });
