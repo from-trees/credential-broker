@@ -22,7 +22,9 @@ interface NativeState {
   lastProbe?: { at: number; outcome: "verified" | "validation_failed" | "reauthorize" };
   sessionLoss?: SessionLoss;
   lastResolvedLoss?: SessionLoss & { restoredAt: number };
+  pendingVerification?: SessionLoss;
   cache?: Envelope;
+  cacheDigest?: string;
   enrollmentFailure?: EnrollmentFailure;
   lease?: { id: string; expiresAt: number; mode: Mode; managed?: boolean; requestId?: string; validationFor?: string };
   waiters?: { id: string; lastSeen: number }[];
@@ -34,6 +36,7 @@ interface NativeState {
 const MAX_CACHE_BYTES = 64 * 1024;
 const WAIT_HEARTBEAT_MS = 15_000;
 const WAIT_ABANDONED_MS = 120_000;
+const RECOVERY_RETRY_MS = 5 * 60_000;
 const VALIDATION_FRESH_MS = 60_000;
 
 function cacheIdentity(raw: string) {
@@ -85,18 +88,29 @@ export class NativeCodexCredential extends DurableObject<NativeEnvironment> {
 
   async #read(): Promise<NativeState> {
     const state = (await this.ctx.storage.get<NativeState>("native-codex")) ?? { version: 0 };
-    if (!state.lease || state.lease.expiresAt > Date.now()) return state;
-    // The runner may have rotated the refresh token before it was lost. Never
-    // give its pre-checkout copy to another runner on an ambiguous outcome.
+    if (!state.lease) {
+      // The validator may have been disabled when the recovery alarm fired.
+      if (state.pendingVerification && this.env.NATIVE_CODEX_CONSOLE === "enabled" &&
+          await this.ctx.storage.getAlarm() === null) {
+        await this.ctx.storage.setAlarm(Math.max(Date.now(), state.nextMaintenance ?? 0));
+      }
+      return state;
+    }
+    if (state.lease.expiresAt > Date.now()) return state;
+    const lease = state.lease;
+    // End custody immediately. Only the broker's native check may use the
+    // retained cache until it has verified the latest persisted checkpoint.
+    const pendingVerification: SessionLoss | undefined = lease.mode === "run" && state.cache ? state.pendingVerification ?? {
+      at: lease.expiresAt, requestId: lease.requestId ?? lease.validationFor,
+      reason: !lease.managed ? "runner_lease_expired"
+        : lease.validationFor ? "validation_lease_expired" : "maintenance_lease_expired",
+    } : undefined;
     const expired: NativeState = {
-      ...state, lease: undefined, cache: undefined, nextMaintenance: undefined,
-      sessionLoss: state.lease.mode === "enroll" ? state.sessionLoss : {
-        at: state.lease.expiresAt,
-        requestId: state.lease.requestId ?? state.lease.validationFor,
-        reason: !state.lease.managed ? "runner_lease_expired"
-          : state.lease.validationFor ? "validation_lease_expired" : "maintenance_lease_expired",
-      },
-      enrollmentFailure: state.lease.managed && state.lease.mode === "enroll" ? "timed_out" : undefined,
+      ...state, lease: undefined, validation: undefined, checkpoint: undefined,
+      cacheDigest: state.checkpoint?.digest ?? state.cacheDigest ?? state.lastCommit?.digest,
+      pendingVerification,
+      nextMaintenance: pendingVerification ? Date.now() + (lease.managed ? RECOVERY_RETRY_MS : 0) : undefined,
+      enrollmentFailure: lease.managed && lease.mode === "enroll" ? "timed_out" : undefined,
     };
     await this.#store(expired);
     if (state.lease.managed) await this.stopNativeRunner().catch(() => undefined);
@@ -106,7 +120,7 @@ export class NativeCodexCredential extends DurableObject<NativeEnvironment> {
   async #checkout(mode: Mode, managed = false, requestId?: string, validationFor?: string) {
     if (mode !== "enroll" && mode !== "run") throw new Error("invalid_native_operation");
     const state = await this.#read();
-    if (state.lease) return { kind: "busy" } as const;
+    if (state.lease || (state.pendingVerification && !managed)) return { kind: "busy" } as const;
     if (mode === "run" && !state.cache) return { kind: "reauthorize" } as const;
     if (mode === "enroll" && state.cache) return { kind: "already_enrolled" } as const;
     const keys = await keyring<string>(this.env);
@@ -136,6 +150,10 @@ export class NativeCodexCredential extends DurableObject<NativeEnvironment> {
           const keys = await keyring<string>(this.env);
           const auth = await keys.open(this.ctx.id.toString(), state.version, state.cache);
           return { kind: "granted", leaseId: state.lease.id, expiresAt: state.lease.expiresAt, auth } as const;
+        }
+        if (state.pendingVerification) {
+          if (index >= 0) await this.#store({ ...state, waiters: waiters.filter((entry) => entry.id !== requestId) });
+          return { kind: "validation_failed" } as const;
         }
         if (!state.cache || this.env.NATIVE_CODEX_CONSOLE !== "enabled") {
           if (index >= 0) await this.#store({ ...state, waiters: waiters.filter((entry) => entry.id !== requestId) });
@@ -183,13 +201,15 @@ export class NativeCodexCredential extends DurableObject<NativeEnvironment> {
     if (state.lastCommit?.leaseId === leaseId) return state.lastCommit.digest === hash;
     if (state.identity && identity !== state.identity) throw new Error("native_account_changed");
     const keys = await keyring<string>(this.env);
-    const version = (state.checkpoint?.digest ?? state.lastCommit?.digest) === hash && state.cache?.keyId === keys.active
+    const version = (state.cacheDigest ?? state.checkpoint?.digest ?? state.lastCommit?.digest) === hash && state.cache?.keyId === keys.active
       ? state.version : state.version + 1;
     const cache = version === state.version ? state.cache! : await keys.seal(this.ctx.id.toString(), version, auth);
     const savedAt = Date.now();
     let expiry;
     try { expiry = decodeJwt(JSON.parse(auth).tokens.access_token).exp; } catch { /* Native fallback uses cache age. */ }
-    const nextMaintenance = this.env.NATIVE_CODEX_CONSOLE === "enabled"
+    const verified = maintenanceOk === true && (typeof expiry !== "number" || expiry * 1000 > savedAt);
+    const pendingVerification = verified ? undefined : state.pendingVerification;
+    const nextMaintenance = pendingVerification ? savedAt + RECOVERY_RETRY_MS : this.env.NATIVE_CODEX_CONSOLE === "enabled"
       ? (maintenanceOk === false || (typeof expiry === "number" && expiry * 1000 <= savedAt)
         ? savedAt + 30 * 60_000
         : Math.max(savedAt + 60_000, typeof expiry === "number" ? expiry * 1000 - 4 * 60_000 : savedAt + 24 * 60 * 60_000))
@@ -197,17 +217,17 @@ export class NativeCodexCredential extends DurableObject<NativeEnvironment> {
     const lastMaintenance = maintenanceOk === undefined || state.lease?.validationFor
       ? state.lastMaintenance : { at: savedAt, ok: maintenanceOk };
     const validation = state.lease?.validationFor
-      ? { requestId: state.lease.validationFor, at: savedAt, ok: maintenanceOk === true &&
-          (typeof expiry !== "number" || expiry * 1000 > savedAt) }
+      ? { requestId: state.lease.validationFor, at: savedAt, ok: verified }
       : undefined;
     const lastTaskReturn = state.lease?.requestId
       ? { leaseId, requestId: state.lease.requestId, digest: hash } : state.lastTaskReturn;
+    const resolvedLoss = verified ? state.pendingVerification : state.lease?.mode === "enroll" ? state.sessionLoss : undefined;
     await this.#store({
+      pendingVerification, cacheDigest: hash,
       waiters: state.waiters, validation, version, identity, savedAt, cache, lastMaintenance, nextMaintenance,
-      lastResolvedLoss: state.lease?.mode === "enroll" && state.sessionLoss
-        ? { ...state.sessionLoss, restoredAt: savedAt } : state.lastResolvedLoss,
+      lastResolvedLoss: resolvedLoss ? { ...resolvedLoss, restoredAt: savedAt } : state.lastResolvedLoss,
       lastProbe: maintenanceOk === undefined ? (state.lease?.mode === "enroll" ? undefined : state.lastProbe)
-        : { at: savedAt, outcome: maintenanceOk && (typeof expiry !== "number" || expiry * 1000 > savedAt) ? "verified" : "validation_failed" },
+        : { at: savedAt, outcome: verified ? "verified" : "validation_failed" },
       lastCommit: { leaseId, digest: hash }, lastTaskReturn,
     });
     return true;
@@ -225,10 +245,10 @@ export class NativeCodexCredential extends DurableObject<NativeEnvironment> {
       }
       if (state.checkpoint && hash === state.lastCommit?.digest && hash !== state.checkpoint.digest) return false;
       const keys = await keyring<string>(this.env);
-      const currentHash = state.checkpoint?.digest ?? state.lastCommit?.digest;
+      const currentHash = state.cacheDigest ?? state.checkpoint?.digest ?? state.lastCommit?.digest;
       const version = currentHash === hash && state.cache?.keyId === keys.active ? state.version : state.version + 1;
       const cache = version === state.version ? state.cache! : await keys.seal(this.ctx.id.toString(), version, auth);
-      await this.#store({ ...state, cache, version, savedAt: Date.now(), checkpoint: { sequence, digest: hash } });
+      await this.#store({ ...state, cache, cacheDigest: hash, version, savedAt: Date.now(), checkpoint: { sequence, digest: hash } });
       return true;
     });
   }
@@ -272,13 +292,13 @@ export class NativeCodexCredential extends DurableObject<NativeEnvironment> {
   async status() {
     return this.#exclusive(async () => {
       const state = await this.#read();
-      const health = state.lease ? "leased" : state.cache ? "connected" : state.version ? "reauthorize" : "unconnected";
+      const health = state.lease ? "leased" : state.pendingVerification ? "verifying" : state.cache ? "connected" : state.version ? "reauthorize" : "unconnected";
       const lease = state.lease;
       const operation: "task" | "validation" | "enrollment" | "maintenance" | undefined = lease?.requestId ? "task" : lease?.validationFor ? "validation"
         : lease?.mode === "enroll" ? "enrollment" : lease ? "maintenance" : undefined;
       return { health, operation, leaseExpiresAt: lease?.expiresAt, version: state.version, savedAt: state.savedAt,
         nextMaintenance: state.nextMaintenance, lastMaintenance: state.lastMaintenance, lastProbe: state.lastProbe,
-        sessionLoss: state.sessionLoss, lastResolvedLoss: state.lastResolvedLoss };
+        pendingVerification: state.pendingVerification, sessionLoss: state.sessionLoss, lastResolvedLoss: state.lastResolvedLoss };
     });
   }
 
@@ -360,10 +380,12 @@ export class NativeCodexCredential extends DurableObject<NativeEnvironment> {
       return { state: "running", output: lease.mode === "enroll" ? payload.output : undefined } as const;
     }
     if (lease.mode === "run" && payload.state === "failed" && payload.reason === "refresh_rejected") {
+      if ((await this.#read()).lease?.id !== lease.id) return { state: "idle" } as const;
       const at = Date.now();
-      await this.#store({ ...state, lease: undefined, cache: undefined, nextMaintenance: undefined,
+      const requestId = lease.validationFor ?? state.pendingVerification?.requestId;
+      await this.#store({ ...state, lease: undefined, cache: undefined, cacheDigest: undefined, pendingVerification: undefined, nextMaintenance: undefined,
         lastProbe: { at, outcome: "reauthorize" },
-        sessionLoss: { at, reason: "refresh_rejected", ...(lease.validationFor ? { requestId: lease.validationFor } : {}) } });
+        sessionLoss: { at, reason: "refresh_rejected", ...(requestId ? { requestId } : {}) } });
       await this.stopNativeRunner().catch(() => undefined);
       return { state: "failed" } as const;
     }
@@ -371,24 +393,26 @@ export class NativeCodexCredential extends DurableObject<NativeEnvironment> {
     if (payload.state === "finished" && typeof payload.auth === "string") {
       try {
         const saved = await this.#checkin(lease.id, payload.auth, lease.mode === "run" ? payload.ok === true : undefined);
-        if (saved) {
-          await this.stopNativeRunner().catch(() => undefined);
-          return { state: "connected" } as const;
-        }
+        if (!saved) return { state: "idle" } as const;
+        await this.stopNativeRunner().catch(() => undefined);
+        return { state: "connected" } as const;
       } catch (error) {
         if (!(error instanceof Error) || !["invalid_native_cache", "native_account_changed"].includes(error.message)) throw error;
       }
       failure = "cache_rejected";
     }
     const enrollmentFailure = lease.mode === "enroll" ? failure : undefined;
-    // A lost maintenance process may already have rotated the refresh token.
+    // A missing or malformed result is inconclusive. Retry the last sealed
+    // cache even if the process failed to return a rotated copy.
+    const at = Date.now();
+    const pendingVerification: SessionLoss | undefined = lease.mode === "run" ? state.pendingVerification ?? {
+      at, reason: failure === "cache_rejected" ? "cache_rejected" : "maintenance_result_missing",
+      requestId: lease.validationFor,
+    } : undefined;
     await this.#store({
-      ...state, lease: undefined, nextMaintenance: undefined, enrollmentFailure,
-      cache: lease.mode === "run" ? undefined : state.cache,
-      sessionLoss: lease.mode === "enroll" ? state.sessionLoss : {
-        at: Date.now(), reason: failure === "cache_rejected" ? "cache_rejected" : "maintenance_result_missing",
-        requestId: lease.validationFor,
-      },
+      ...state, lease: undefined, enrollmentFailure, pendingVerification,
+      lastProbe: pendingVerification ? { at, outcome: "validation_failed" } : state.lastProbe,
+      nextMaintenance: pendingVerification ? at + RECOVERY_RETRY_MS : undefined,
     });
     await this.stopNativeRunner().catch(() => undefined);
     return { state: "failed", reason: enrollmentFailure } as const;
@@ -398,6 +422,7 @@ export class NativeCodexCredential extends DurableObject<NativeEnvironment> {
     return this.#exclusive(async () => {
       const state = await this.#read();
       if (state.lease?.mode !== "enroll" || !state.lease.managed) {
+        if (state.pendingVerification) return { state: "verifying" } as const;
         if (state.enrollmentFailure) return { state: "failed", reason: state.enrollmentFailure } as const;
         return { state: state.cache ? "connected" : "idle" } as const;
       }
@@ -419,10 +444,13 @@ export class NativeCodexCredential extends DurableObject<NativeEnvironment> {
         state.nextMaintenance <= Date.now() && this.env.NATIVE_CODEX_CONSOLE === "enabled") {
         try {
           if (await this.#startManaged("run") === "runner_unavailable") {
-            await this.#store({ ...state, nextMaintenance: Date.now() + 5 * 60_000 });
+            await this.#store({ ...state, nextMaintenance: Date.now() + RECOVERY_RETRY_MS });
           }
+        } catch {
+          // A lost launch reply leaves a managed lease with its own polling alarm.
+          const current = await this.#read();
+          if (!current.lease && current.cache) await this.#store({ ...current, nextMaintenance: Date.now() + RECOVERY_RETRY_MS });
         }
-        catch { /* The persisted lease lets the alarm recover an interrupted launch. */ }
       }
     });
   }

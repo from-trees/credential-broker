@@ -76,8 +76,9 @@ export class NativeCodexPool extends DurableObject<NativeCodexBindings> {
         for (const { returned } of slots) {
           if (returned) requests.splice(requests.indexOf(returned), 1);
         }
-        if (slots.some(({ health }) => health === "unavailable") &&
-            !slots.some(({ health }) => health === "connected" || health === "leased")) {
+        const canServeOrRecover = slots.some(({ health }) =>
+          health === "connected" || health === "leased" || health === "verifying");
+        if (slots.some(({ health }) => health === "unavailable") && !canServeOrRecover) {
           throw new Error("native_codex_slots_unavailable");
         }
         const available = slots.find(({ slot, health }) => health === "connected" &&
@@ -87,7 +88,7 @@ export class NativeCodexPool extends DurableObject<NativeCodexBindings> {
           // Bounds a reservation whose checkout reply never arrives. The actual lease expiry replaces it on grant.
           request.reservedUntil = now + 22 * 60_000;
           result = { kind: "reserved", slot: available.slot };
-        } else if (!slots.some(({ health }) => health === "connected" || health === "leased")) {
+        } else if (!canServeOrRecover) {
           requests.splice(requests.indexOf(request), 1);
           result = { kind: request.lastFailure ?? "reauthorize" };
         }
