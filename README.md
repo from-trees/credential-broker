@@ -16,5 +16,6 @@ pnpm verify
 - [Security model](docs/security.md)
 - [Deployment](docs/deployment.md)
 - [API](docs/api.md)
+- [GitHub deployment credentials](docs/github-deployments.md)
 
 Apache License 2.0.

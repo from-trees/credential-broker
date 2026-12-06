@@ -25,8 +25,10 @@ if (!adminRoles || Object.keys(adminRoles).length !== 1 || Object.values(adminRo
 const config = JSON.parse(readFileSync("wrangler.jsonc", "utf8"));
 delete config.$schema;
 config.main = resolve(config.main);
-config.routes = [{ pattern: host, custom_domain: true }];
-config.vars = { ADMIN_HOST: host, ACCESS_ISSUER: issuer, ACCESS_AUDIENCE: audience };
+const exchangeHost = "deploy-credentials.from-trees.com";
+if (host === exchangeHost) throw new Error("The deployment exchange requires a dedicated hostname.");
+config.routes = [host, exchangeHost].map(pattern => ({pattern, custom_domain:true}));
+config.vars = { DEPLOYMENT_ACCOUNT_ID: process.env.CLOUDFLARE_ACCOUNT_ID, ADMIN_HOST: host, ACCESS_ISSUER: issuer, ACCESS_AUDIENCE: audience };
 
 const workerSecrets = { ADMIN_ROLES: roles };
 // Production namespaces and application policy are supplied by the protected

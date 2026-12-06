@@ -1,0 +1,12 @@
+name: From Trees Cloudflare deployment lease
+description: Exchange the GitHub production job identity for its approved Cloudflare deployment permissions.
+outputs:
+  token:
+    description: Masked Cloudflare token for deployment steps in this job
+  account-id:
+    description: Cloudflare account that issued the token
+runs:
+  using: node24
+  main: acquire.mjs
+  post: release.mjs
+  post-if: always()

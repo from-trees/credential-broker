@@ -7,9 +7,9 @@
 
 The status response may include provider, account label, health, authorized application IDs, version, expiry, next alarm, last renewal and recent fixed-code events. Time fields are Unix milliseconds. It never includes a credential or encryption key. Failed verification returns 403. Unrecognized paths return 404. Other methods return 405.
 
-## Planned application interfaces
+## GitHub deployment exchange
 
-The private Cloudflare service binding and the external HTTPS machine API will resolve callers to broker application identities and use the same credential-level authorization rules. The broker will verify external workload identities directly over HTTPS. API routes and provider-specific response formats will be defined when the first application integration lands. Neither application interface is enabled in the foundation. See [application access](architecture.md#application-access).
+The separate machine hostname accepts GitHub OIDC job assertions for approved Cloudflare deployment policies. Enroll a repository through the broker owner console and use the version-pinned action in its production workflow. See [GitHub deployment credentials](github-deployments.md) for enrollment, exchange, revocation and recovery.
 
 ## Trusted native Codex runner
 

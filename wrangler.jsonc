@@ -29,6 +29,10 @@
       {
         "name": "SERVICE_CREDENTIALS",
         "class_name": "ServiceCredential"
+      },
+      {
+        "name": "DEPLOYMENT_LEASES",
+        "class_name": "DeploymentLease"
       }
     ]
   },
@@ -61,6 +65,12 @@
       "tag": "v5",
       "new_sqlite_classes": [
         "ServiceCredential"
+      ]
+    },
+    {
+      "tag": "v6",
+      "new_sqlite_classes": [
+        "DeploymentLease"
       ]
     }
   ]
