@@ -25,6 +25,10 @@
       {
         "name": "ARTIFACTS_LEASES",
         "class_name": "ArtifactsLease"
+      },
+      {
+        "name": "SERVICE_CREDENTIALS",
+        "class_name": "ServiceCredential"
       }
     ]
   },
@@ -51,6 +55,12 @@
       "tag": "v4",
       "new_sqlite_classes": [
         "ArtifactsLease"
+      ]
+    },
+    {
+      "tag": "v5",
+      "new_sqlite_classes": [
+        "ServiceCredential"
       ]
     }
   ]

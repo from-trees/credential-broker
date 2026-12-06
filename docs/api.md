@@ -20,3 +20,17 @@ A successful checkout returns the slot number alongside the lease and cache. A s
 ## Trusted Cloudflare Artifacts workloads
 
 The private Artifacts entrypoints expose task-scoped repository credential issuance, replacement, and revocation. The administration status response includes an `artifacts` configuration state. See [Cloudflare Artifacts provider](artifacts.md) for the private RPC contract and release configuration.
+
+## Shared Resend credential
+
+A broker owner opens **Connected accounts → Resend → Manage sending credential**, enters a Resend sending key and the verified sender address, and saves. The broker encrypts both fields in one named Durable Object using its existing keyring. Replacement updates the next send across authorized consumers. Disconnect removes the local credential. Revoke an obsolete provider key in Resend after rotation. The owner form shows configuration status and detects concurrent edits.
+
+The first consumer is Custos. Bind only its private sign-in mail capability:
+
+```json
+{ "binding": "SIGN_IN_MAIL", "service": "credential-broker", "entrypoint": "CustosMail" }
+```
+
+The named entrypoint accepts `POST /codes` with JSON fields `to`, `code` (six digits), and `requestId` (a 43-character base64url challenge digest). Credentials selects the stored sender, renders the sign-in message, and calls Resend. Success returns 204. Delivery or credential failure returns 503. Private `GET /ready` returns 204 when the enrolled credential can be decrypted. It does not contact Resend or send mail.
+
+Additional applications can use reviewed operation-specific service bindings backed by the same named credential. Keep the Durable Object namespace private to Credentials. Register and rotate the provider key in the owner console once per credential.

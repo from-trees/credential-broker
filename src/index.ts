@@ -1,5 +1,7 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
 import { createRemoteJWKSet, jwtVerify } from "jose";
+import { resendCredential, smallBody, validMailbox, type ServiceBindings } from "./service-credential";
+export { CustosMail, ServiceCredential } from "./service-credential";
 import { Credential } from "./credential";
 import { nativeCredential, nativeSessionLimit, type NativeCodexBindings } from "./native-codex";
 
@@ -9,7 +11,7 @@ export { ArtifactsLease, MetisArtifactsExecution, MetisArtifactsPublisher } from
 export { Credential };
 export { NativeCodexPool } from "./native-pool";
 export { NativeCodexCredential, NativeCodexRunner } from "./native-codex";
-interface Env extends NativeCodexBindings, ArtifactsBindings {
+interface Env extends NativeCodexBindings, ArtifactsBindings, ServiceBindings {
   CREDENTIALS: DurableObjectNamespace<Credential>;
   ADMIN_HOST?: string;
   ACCESS_ISSUER?: string;
@@ -58,7 +60,7 @@ async function identify(request: Request, env: Env) {
   }
 }
 
-function page(contents: string) { return `<!doctype html>
+function page(contents: string, title = "Codex · ChatGPT Business", extra = "") { return `<!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Credential Broker</title>
 <style>
@@ -77,9 +79,9 @@ button{font:inherit;color:white;background:#1e4936;border:0;border-radius:.5rem;
 pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#eef1ea;padding:1rem;border-radius:.5rem}
 </style>
 <header>Credential Broker</header><main><h1>Connected accounts</h1><section>
-<h2>Codex · ChatGPT Business</h2>
+<h2>${title}</h2>
 ${contents}
-</section></main></html>`; }
+</section>${extra}</main></html>`; }
 
 
 const consolePath = "/v1/admin/native-console";
@@ -177,18 +179,57 @@ poll();
     '<p><a href="/">Connected accounts</a></p>' + script), 200, "text/html; charset=utf-8", { nonce });
 }
 
+const mailPath = "/v1/admin/resend";
+
+async function manageResend(request: Request, env: Env, subject: string) {
+  const credential = resendCredential(env);
+  if (request.method === "POST") {
+    if (request.headers.get("Origin") !== new URL(request.url).origin) return reply("Access denied", 403);
+    if (request.headers.get("Content-Type")?.split(";")[0] !== "application/x-www-form-urlencoded") return reply("Expected a form", 415);
+    const body = await smallBody(request);
+    if (!body) return reply("Invalid form", 400);
+    const form = new URLSearchParams(body);
+    const revision = form.get("version");
+    if (!revision || !/^\d{1,12}$/.test(revision)) return reply("Invalid version", 400);
+    const action = form.get("action");
+    let value = null;
+    if (action === "save") {
+      const key = form.get("key"), sender = form.get("sender")?.trim();
+      if (!key || !/^re_[A-Za-z0-9_-]{8,200}$/.test(key) || !validMailbox(sender)) return reply("Enter the Resend key and a verified sender address.", 400);
+      value = {key, sender};
+    } else if (action !== "disconnect") return reply("Invalid action", 400);
+    if (!await credential.replace(Number(revision), value, subject)) return reply("The credential changed. Reload before editing.", 409);
+    return new Response(null, { status:303, headers:{ Location:mailPath, "Cache-Control":"no-store" } });
+  }
+  const status = await credential.status();
+  const revision = '<input type="hidden" name="version" value="' + status.version + '">';
+  const content = '<p>' + (status.configured ? "Configured" : "Awaiting enrollment") + ' · Custos sign-in email</p>' +
+    '<form action="' + mailPath + '" method="post">' + revision + '<input type="hidden" name="action" value="save">' +
+    '<p><label>Verified sender address <input type="email" name="sender" required></label></p>' +
+    '<p><label>Resend sending key <input type="password" autocomplete="new-password" name="key" required></label></p>' +
+    '<button>' + (status.configured ? "Replace credential" : "Save credential") + '</button></form>' +
+    (status.configured ? '<form action="' + mailPath + '" method="post">' + revision +
+    '<input type="hidden" name="action" value="disconnect"><button>Disconnect Resend</button></form>' : "") +
+    '<p><a href="/">Connected accounts</a></p>';
+  return reply(page(content, "Resend"), 200, "text/html; charset=utf-8", { referrerPolicy:"same-origin" });
+}
+
 export default class Broker extends WorkerEntrypoint<Env> {
   async fetch(request: Request) {
     const url = new URL(request.url);
     if (url.protocol !== "https:" || url.host !== this.env.ADMIN_HOST) return reply("Not found", 404);
-    if (request.method !== "GET" && (request.method !== "POST" || url.pathname !== consolePath)) {
+    if (request.method !== "GET" && (request.method !== "POST" || (url.pathname !== consolePath && url.pathname !== mailPath))) {
       return reply("Method not allowed", 405);
     }
-    if (url.pathname !== "/" && url.pathname !== "/v1/admin/status" && url.pathname !== consolePath) {
+    if (url.pathname !== "/" && url.pathname !== "/v1/admin/status" && url.pathname !== consolePath && url.pathname !== mailPath) {
       return reply("Not found", 404);
     }
     const identity = await identify(request, this.env);
     if (!identity) return reply("Access denied", 403);
+    if (url.pathname === mailPath) {
+      if (identity.role !== "owner") return reply("Access denied", 403);
+      try { return await manageResend(request, this.env, identity.subject); } catch { return reply("Credential service unavailable", 503); }
+    }
     const limit = nativeSessionLimit(this.env);
     const slot = Number(url.searchParams.get("slot") ?? "1");
     if (!Number.isInteger(slot) || slot < 1 || slot > limit) return reply("Not found", 404);
@@ -237,7 +278,8 @@ export default class Broker extends WorkerEntrypoint<Env> {
             (session.lastResolvedLoss ? "<details><summary>Previous session incident</summary>" +
               sessionLossDescription(session.lastResolvedLoss) + "</details>" : "") + "</div>").join("");
         // The browser needs the same-origin form POST's Origin for the CSRF check.
-        return reply(page(description), 200, "text/html; charset=utf-8", { referrerPolicy: "same-origin" });
+        return reply(page(description, "Codex · ChatGPT Business", identity.role === "owner" ?
+          '<section><h2>Resend</h2><a href="' + mailPath + '">Manage sending credential</a></section>' : ""), 200, "text/html; charset=utf-8", { referrerPolicy: "same-origin" });
       }
       const account = await this.env.CREDENTIALS.getByName(identity.namespace).status();
       return reply(JSON.stringify({
