@@ -231,9 +231,14 @@ test("direct Custos sign-in verifies the transaction and the explicitly linked s
   assert.equal(accepted.status, 200);
   assert.deepEqual(await accepted.json(), { enrollment:"unavailable", account:null, artifacts:"disabled" });
   for (const changes of [{sub:"unknown"},{aud:"other"},{iss:"https://other.example"},{nonce:"wrong"},
-    {email_verified:false},{email:"other@example.test"},{auth_time:1},{exp:1}]) {
+    {email_verified:false},{email:""},{auth_time:1},{exp:1}]) {
     assert.equal((await complete(runtime, await flow(runtime,"owner",changes))).status,403);
   }
+  const renamed = await complete(runtime, await flow(runtime, "owner", {email:"renamed@example.test"}));
+  assert.equal(renamed.status,303);
+  const renamedSession = renamed.headers.getSetCookie()
+    .find(value => value.startsWith("__Host-credentials-session=")).split(";")[0];
+  assert.deepEqual(await (await status(renamedSession)).json(), { enrollment:"unavailable", account:null, artifacts:"disabled" });
   const first = await flow(runtime,"owner"), second = await flow(runtime,"owner");
   assert.equal((await complete(runtime,{...first,cookie:second.cookie})).status,403);
   first.callback.searchParams.set("iss","https://other.example");

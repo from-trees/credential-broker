@@ -57,11 +57,11 @@ async function open(request: Request, env: OwnerBindings, name: string) {
   });
   return result.payload;
 }
-function identity(env: OwnerBindings, sub: unknown, email: unknown) {
-  if (typeof sub !== "string" || typeof email !== "string" || !env.CREDENTIAL_NAMESPACE) return null;
+function identity(env: OwnerBindings, sub: unknown) {
+  if (typeof sub !== "string" || !env.CREDENTIAL_NAMESPACE) return null;
   const identities = JSON.parse(env.CUSTOS_IDENTITIES ?? "{}");
   const link = Object.hasOwn(identities, sub) && identities[sub];
-  if (!link || typeof link.subject !== "string" || link.email !== email) return null;
+  if (!link || typeof link.subject !== "string") return null;
   const roles = JSON.parse(env.ADMIN_ROLES ?? "{}");
   const role = Object.hasOwn(roles, link.subject) && roles[link.subject];
   if (!["owner", "credential_admin", "operator", "developer"].includes(role)) return null;
@@ -70,7 +70,7 @@ function identity(env: OwnerBindings, sub: unknown, email: unknown) {
 export async function identify(request: Request, env: OwnerBindings) {
   try {
     const session = await open(request, env, sessionCookie);
-    return session && identity(env, session.sub, session.email);
+    return session && identity(env, session.sub);
   } catch { return null; }
 }
 export function signedOut(request: Request) {
@@ -110,11 +110,11 @@ export async function finishLogin(request: Request, env: OwnerBindings) {
     const { payload } = await jwtVerify(id_token, keys, { issuer, audience: env.CUSTOS_CLIENT_ID!, algorithms: ["RS256"],
       requiredClaims: ["iat", "exp", "sub", "nonce", "email", "email_verified", "auth_time"], maxTokenAge: 300 });
     if (payload.aud !== env.CUSTOS_CLIENT_ID || payload.nonce !== flow.nonce || payload.email_verified !== true ||
-        !identity(env, payload.sub, payload.email) || typeof payload.auth_time !== "number" || !Number.isSafeInteger(payload.auth_time) || payload.auth_time > now()) throw Error();
+        typeof payload.email !== "string" || !payload.email || !identity(env, payload.sub) || typeof payload.auth_time !== "number" || !Number.isSafeInteger(payload.auth_time) || payload.auth_time > now()) throw Error();
     const remaining = payload.auth_time + week - now();
     if (remaining <= 0) throw Error();
     result = response(303, flow.returnTo);
-    result.headers.append("Set-Cookie", await seal(env, sessionCookie, { sub: payload.sub, email: payload.email }, remaining));
+    result.headers.append("Set-Cookie", await seal(env, sessionCookie, { sub: payload.sub }, remaining));
     result.headers.append("Set-Cookie", setCookie(signedOutCookie, "", 0));
   } catch { result = response(403); }
   result.headers.append("Set-Cookie", setCookie(flowCookie, "", 0));
