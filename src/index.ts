@@ -5,6 +5,7 @@ export { CustosMail, ServiceCredential } from "./service-credential";
 import { deploymentRequest, type DeploymentBindings } from "./deployment";
 import { deploymentAdmin, deploymentAudience } from "./deployment-policy";
 import { manageDeployments } from "./deployment-admin";
+import { manageWorkspaceKeys, workspaceKeysPath } from "./workspace-key-admin";
 export { DeploymentLease } from "./deployment";
 import { Credential } from "./credential";
 import { nativeCredential, nativeSessionLimit, type NativeCodexBindings } from "./native-codex";
@@ -206,10 +207,10 @@ export default class Broker extends WorkerEntrypoint<Env> {
       if (await identify(request, this.env)) return new Response(null, { status: 303, headers: { Location: "/", "Cache-Control": "no-store" } });
       return signedOutPage("/");
     }
-    if (request.method !== "GET" && (request.method !== "POST" || (url.pathname !== consolePath && url.pathname !== mailPath && url.pathname !== deploymentAdmin))) {
+    if (request.method !== "GET" && (request.method !== "POST" || (url.pathname !== consolePath && url.pathname !== mailPath && url.pathname !== deploymentAdmin && url.pathname !== workspaceKeysPath))) {
       return reply("Method not allowed", 405);
     }
-    if (url.pathname !== "/" && url.pathname !== "/v1/admin/status" && url.pathname !== consolePath && url.pathname !== mailPath && url.pathname !== deploymentAdmin) {
+    if (url.pathname !== "/" && url.pathname !== "/v1/admin/status" && url.pathname !== consolePath && url.pathname !== mailPath && url.pathname !== deploymentAdmin && url.pathname !== workspaceKeysPath) {
       return reply("Not found", 404);
     }
     const identity = await identify(request, this.env);
@@ -223,9 +224,11 @@ export default class Broker extends WorkerEntrypoint<Env> {
       }
       return reply("Access denied", 403);
     }
-    if (url.pathname === mailPath || url.pathname === deploymentAdmin) {
+    if (url.pathname === mailPath || url.pathname === deploymentAdmin || url.pathname === workspaceKeysPath) {
       if (identity.role !== "owner") return reply("Access denied", 403);
       try {
+        if (url.pathname === workspaceKeysPath)
+          return await manageWorkspaceKeys(request, this.env, identity.subject, this.env.DEPLOYMENT_ACCOUNT_ID, page, reply);
         return url.pathname === mailPath ? await manageResend(request, this.env, identity.subject) :
           await manageDeployments(request, this.env, identity.subject, page, reply);
       } catch { return reply("Credential service unavailable", 503); }
@@ -279,7 +282,7 @@ export default class Broker extends WorkerEntrypoint<Env> {
               sessionLossDescription(session.lastResolvedLoss) + "</details>" : "") + "</div>").join("");
         // The browser needs the same-origin form POST's Origin for the CSRF check.
         return reply(page(description, "Codex · ChatGPT Business", identity.role === "owner" ?
-          '<section><h2>Resend</h2><a href="' + mailPath + '">Manage sending credential</a></section><section><h2>GitHub deployments</h2><a href="' + deploymentAdmin + '">Manage deployment credentials and policies</a></section>' : ""), 200, "text/html; charset=utf-8", { referrerPolicy: "same-origin" });
+          '<section><h2>Resend</h2><a href="' + mailPath + '">Manage sending credential</a></section><section><h2>GitHub deployments</h2><a href="' + deploymentAdmin + '">Manage deployment credentials and policies</a></section><section><h2>Workspace OIDC</h2><a href="' + workspaceKeysPath + '">Install workspace encryption keys</a></section>' : ""), 200, "text/html; charset=utf-8", { referrerPolicy: "same-origin" });
       }
       const account = await this.env.CREDENTIALS.getByName(identity.namespace).status();
       return reply(JSON.stringify({
