@@ -57,6 +57,11 @@ jobs:
         run: node infra/production/verify-owner-login.mjs registration
       - name: Deploy Worker
         run: node infra/production/deploy-worker.mjs
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd
+        if: env.BROKER_RETIRE_ACCESS_APP_ID != ''
+        with:
+          terraform_version: 1.16.0
+          terraform_wrapper: false
       - name: Retire the old Credentials sign-in gate after deployment
         if: env.BROKER_RETIRE_ACCESS_APP_ID != ''
         run: node infra/production/retire-access.mjs
