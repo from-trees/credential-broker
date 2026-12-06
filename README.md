@@ -1,6 +1,6 @@
 # Credential Broker
 
-A Cloudflare Worker foundation for owning renewable credentials and delegating short-lived access to trusted applications. Owners sign in with Custos at `signin.from-trees.com`. Cloudflare Access connects that sign-in to the existing Credentials owner account. Durable Objects own encrypted credential state and refresh schedules.
+A Cloudflare Worker foundation for owning renewable credentials and delegating short-lived access to trusted applications. Owners sign in with Custos at `signin.from-trees.com`. Credentials maps each enrolled Custos identity to its existing local account and permissions. Durable Objects own encrypted credential state and refresh schedules.
 
 Custos sign-in mail uses a private binding backed by one centrally encrypted Resend credential. Owners enroll and rotate it in **Connected accounts → Resend**.
 

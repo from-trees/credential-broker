@@ -1,5 +1,5 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
-import { createRemoteJWKSet, jwtVerify } from "jose";
+import { beginLogin, callbackPath, finishLogin, identify, logout, type OwnerBindings } from "./owner-login";
 import { resendCredential, smallBody, validMailbox, type ServiceBindings } from "./service-credential";
 export { CustosMail, ServiceCredential } from "./service-credential";
 import { deploymentRequest, type DeploymentBindings } from "./deployment";
@@ -15,16 +15,9 @@ export { ArtifactsLease, MetisArtifactsExecution, MetisArtifactsPublisher } from
 export { Credential };
 export { NativeCodexPool } from "./native-pool";
 export { NativeCodexCredential, NativeCodexRunner } from "./native-codex";
-interface Env extends NativeCodexBindings, ArtifactsBindings, DeploymentBindings {
+interface Env extends OwnerBindings, NativeCodexBindings, ArtifactsBindings, DeploymentBindings {
   CREDENTIALS: DurableObjectNamespace<Credential>;
-  ADMIN_HOST?: string;
-  ACCESS_ISSUER?: string;
-  ACCESS_AUDIENCE?: string;
-  ADMIN_ROLES?: string;
 }
-type Role = "owner" | "credential_admin" | "operator" | "developer";
-let cached: { issuer: string; keys: ReturnType<typeof createRemoteJWKSet> } | undefined;
-
 function reply(
   body: BodyInit | null, status = 200, type = "text/plain; charset=utf-8",
   { nonce, referrerPolicy = "no-referrer" }: { nonce?: string; referrerPolicy?: "no-referrer" | "same-origin" } = {},
@@ -38,30 +31,6 @@ function reply(
       "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
     },
   });
-}
-
-async function identify(request: Request, env: Env) {
-  const issuer = env.ACCESS_ISSUER;
-  const audience = env.ACCESS_AUDIENCE;
-  if (!issuer || !/^https:\/\/[a-z0-9-]+\.cloudflareaccess\.com$/.test(issuer) || !audience) return null;
-  const assertion = request.headers.get("Cf-Access-Jwt-Assertion");
-  if (!assertion || assertion.length > 8192) return null;
-  try {
-    if (cached?.issuer !== issuer) {
-      cached = { issuer, keys: createRemoteJWKSet(new URL("/cdn-cgi/access/certs", issuer), { timeoutDuration: 5000 }) };
-    }
-    const { payload } = await jwtVerify(assertion, cached.keys, {
-      issuer, audience, algorithms: ["RS256"], requiredClaims: ["sub", "exp", "iat", "email"],
-    });
-    const subject = payload.sub;
-    if (!subject || typeof payload.email !== "string" || !payload.email.includes("@")) return null;
-    const roles = JSON.parse(env.ADMIN_ROLES ?? "{}") as Record<string, Role>;
-    const role = Object.hasOwn(roles, subject) ? roles[subject] : undefined;
-    if (role !== "owner" && role !== "credential_admin" && role !== "operator" && role !== "developer") return null;
-    return { role, subject, namespace: JSON.stringify([issuer, subject, "codex"]) };
-  } catch {
-    return null;
-  }
 }
 
 function page(contents: string, title = "Codex · ChatGPT Business", extra = "") { return `<!doctype html>
@@ -85,7 +54,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#eef1ea;padding:1rem;
 <header>Credential Broker</header><main><h1>Connected accounts</h1><section>
 <h2>${title}</h2>
 ${contents}
-</section>${extra}</main></html>`; }
+</section>${extra}<form action="/auth/logout" method="post"><button>Sign out</button></form></main></html>`; }
 
 
 const consolePath = "/v1/admin/native-console";
@@ -223,6 +192,8 @@ export default class Broker extends WorkerEntrypoint<Env> {
     const url = new URL(request.url);
     if (url.origin === deploymentAudience) return deploymentRequest(request, this.env);
     if (url.protocol !== "https:" || url.host !== this.env.ADMIN_HOST) return reply("Not found", 404);
+    if (url.pathname === callbackPath && request.method === "GET") return finishLogin(request, this.env);
+    if (url.pathname === "/auth/logout" && request.method === "POST") return logout(request);
     if (request.method !== "GET" && (request.method !== "POST" || (url.pathname !== consolePath && url.pathname !== mailPath && url.pathname !== deploymentAdmin))) {
       return reply("Method not allowed", 405);
     }
@@ -230,7 +201,13 @@ export default class Broker extends WorkerEntrypoint<Env> {
       return reply("Not found", 404);
     }
     const identity = await identify(request, this.env);
-    if (!identity) return reply("Access denied", 403);
+    if (!identity) {
+      if (request.method === "GET" && (url.pathname === "/" || request.headers.get("Sec-Fetch-Mode") === "navigate")) {
+        const slot = url.searchParams.get("slot");
+        return beginLogin(this.env, url.pathname + (slot && /^\d{1,2}$/.test(slot) ? "?slot=" + slot : ""));
+      }
+      return reply("Access denied", 403);
+    }
     if (url.pathname === mailPath || url.pathname === deploymentAdmin) {
       if (identity.role !== "owner") return reply("Access denied", 403);
       try {

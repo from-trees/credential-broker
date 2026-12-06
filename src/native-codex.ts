@@ -462,7 +462,7 @@ export interface NativeCodexBindings {
   NATIVE_CODEX_SESSION_LIMIT?: string;
   NATIVE_CODEX_OWNER_SUBJECT?: string;
   NATIVE_CODEX_CONSOLE?: string;
-  ACCESS_ISSUER?: string;
+  CREDENTIAL_NAMESPACE?: string;
 }
 
 export function nativeSessionLimit(env: NativeCodexBindings) {
@@ -471,20 +471,20 @@ export function nativeSessionLimit(env: NativeCodexBindings) {
 }
 
 export function nativeCredential(env: NativeCodexBindings, subject: string, slot = 1) {
-  if (!subject || subject !== env.NATIVE_CODEX_OWNER_SUBJECT || !env.ACCESS_ISSUER ||
+  if (!subject || subject !== env.NATIVE_CODEX_OWNER_SUBJECT || !env.CREDENTIAL_NAMESPACE ||
       !Number.isInteger(slot) || slot < 1 || slot > 16) return undefined;
   // Preserve the original Durable Object name for the existing enrollment.
-  const name = slot === 1 ? [env.ACCESS_ISSUER, subject] : [env.ACCESS_ISSUER, subject, slot];
+  const name = slot === 1 ? [env.CREDENTIAL_NAMESPACE, subject] : [env.CREDENTIAL_NAMESPACE, subject, slot];
   return env.NATIVE_CODEX?.getByName(JSON.stringify(name));
 }
 
 // Only the explicitly configured private runtime supervisor receives this binding.
 export class NativeCodexRunner extends WorkerEntrypoint<NativeCodexBindings> {
   #pool() {
-    if (!this.env.NATIVE_CODEX_OWNER_SUBJECT || !this.env.ACCESS_ISSUER || !this.env.NATIVE_CODEX_POOL) {
+    if (!this.env.NATIVE_CODEX_OWNER_SUBJECT || !this.env.CREDENTIAL_NAMESPACE || !this.env.NATIVE_CODEX_POOL) {
       throw new Error("native_codex_runner_unconfigured");
     }
-    return this.env.NATIVE_CODEX_POOL.getByName(JSON.stringify([this.env.ACCESS_ISSUER, this.env.NATIVE_CODEX_OWNER_SUBJECT]));
+    return this.env.NATIVE_CODEX_POOL.getByName(JSON.stringify([this.env.CREDENTIAL_NAMESPACE, this.env.NATIVE_CODEX_OWNER_SUBJECT]));
   }
 
   async waitForCredential(requestId: string, queueWaitMs?: number) { return this.#pool().waitForCredential(requestId, queueWaitMs); }

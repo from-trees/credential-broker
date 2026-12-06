@@ -1,26 +1,22 @@
+import { resolveOwnerLinks } from "./owner-links.mjs";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 const {
-  CI, GITHUB_ACTIONS, GITHUB_EVENT_NAME, GITHUB_REF, TF_VAR_broker_host: host,
-  BROKER_ACCESS_ISSUER: issuer, BROKER_ACCESS_AUDIENCE: audience, BROKER_ADMIN_ROLES: roles, BROKER_KEYRING: keyring,
+  CI, GITHUB_ACTIONS, GITHUB_EVENT_NAME, GITHUB_REF, BROKER_HOST: host,
+  BROKER_CREDENTIAL_NAMESPACE: namespace, BROKER_CUSTOS_CLIENT_ID: clientId, BROKER_ADMIN_ROLES: roles, BROKER_KEYRING: keyring,
 } = process.env;
 
 if (CI !== "true" || GITHUB_ACTIONS !== "true" || GITHUB_EVENT_NAME !== "push" || GITHUB_REF !== "refs/heads/main") {
   throw new Error("Production deployment runs only from GitHub Actions on main.");
 }
-if (!host || !/^[a-z0-9.-]+\.[a-z]+$/.test(host) || !issuer ||
-    !/^https:\/\/[a-z0-9-]+\.cloudflareaccess\.com$/.test(issuer) ||
-    !audience || !/^[a-f0-9]{64}$/.test(audience)) {
-  throw new Error("Cloudflare Access deployment inputs are missing or invalid.");
+if (!host || !/^[a-z0-9.-]+\.[a-z]+$/.test(host) || !namespace || !/^[\w.-]{1,128}$/.test(clientId ?? "")) {
+  throw new Error("Missing broker host, existing storage namespace or Custos client ID.");
 }
-
-const adminRoles = JSON.parse(roles ?? "null");
-if (!adminRoles || Object.keys(adminRoles).length !== 1 || Object.values(adminRoles)[0] !== "owner") {
-  throw new Error("The initial deployment requires one approved Cloudflare Access subject with the owner role.");
-}
+const adminRoles = JSON.parse(roles ?? "{}");
+const { identities, owner } = resolveOwnerLinks(adminRoles, JSON.parse(process.env.BROKER_CUSTOS_LINKS ?? "{}"), process.env.BROKER_OWNER_EMAIL);
 
 const config = JSON.parse(readFileSync("wrangler.jsonc", "utf8"));
 delete config.$schema;
@@ -28,9 +24,13 @@ config.main = resolve(config.main);
 const exchangeHost = "deploy-credentials.from-trees.com";
 if (host === exchangeHost) throw new Error("The deployment exchange requires a dedicated hostname.");
 config.routes = [host, exchangeHost].map(pattern => ({pattern, custom_domain:true}));
-config.vars = { DEPLOYMENT_ACCOUNT_ID: process.env.CLOUDFLARE_ACCOUNT_ID, ADMIN_HOST: host, ACCESS_ISSUER: issuer, ACCESS_AUDIENCE: audience };
+config.vars = { DEPLOYMENT_ACCOUNT_ID: process.env.CLOUDFLARE_ACCOUNT_ID, ADMIN_HOST: host, CREDENTIAL_NAMESPACE: namespace, CUSTOS_CLIENT_ID: clientId };
 
-const workerSecrets = { ADMIN_ROLES: roles };
+const store = process.env.BROKER_CUSTOS_STORE_ID;
+if (!/^[a-f0-9]{32}$/.test(store ?? "")) throw Error("Missing Credentials client secret store");
+config.secrets_store_secrets = [{ binding: "CUSTOS_CLIENT_SECRET", store_id: store, secret_name: "CREDENTIALS_CUSTOS_CLIENT" }];
+
+const workerSecrets = { ADMIN_ROLES: roles, CUSTOS_IDENTITIES: JSON.stringify(identities) };
 // Production namespaces and application policy are supplied by the protected
 // deployment environment. Keep them out of the public Wrangler configuration.
 const artifactBindings = process.env.BROKER_ARTIFACTS_BINDINGS;
@@ -72,7 +72,7 @@ if (keyring) {
   });
   if (containers.status !== 0) throw new Error("The production token cannot access Cloudflare Containers.");
   workerSecrets.KEYRING = keyring;
-  workerSecrets.NATIVE_CODEX_OWNER_SUBJECT = Object.keys(adminRoles)[0];
+  workerSecrets.NATIVE_CODEX_OWNER_SUBJECT = owner;
   config.vars.NATIVE_CODEX_CONSOLE = "enabled";
   config.containers = [{
     class_name: "NativeCodexCredential", image: resolve("runtime/native-console/Dockerfile"),
@@ -93,7 +93,13 @@ try {
     "--secrets-file", secretsPath, "--message", "Reviewed commit " + process.env.GITHUB_SHA,
   ], { encoding: "utf8", timeout: 180_000 });
   const version = /^Current Version ID: ([a-f0-9-]+)$/m.exec(deploy.stdout ?? "")?.[1];
-  if (deploy.status !== 0 || !version) throw new Error("Wrangler deployment did not return a verified version.");
+  if (deploy.status !== 0 || !version) {
+    const diagnostics = (deploy.stderr ?? "") + (deploy.stdout ?? "");
+    const code = /\bcode:\s*(\d{3,8})/i.exec(diagnostics)?.[1];
+    const binding = /secrets.store.*(?:permission|authorization)/i.test(diagnostics);
+    throw new Error("Wrangler deployment failed" + (binding ? " while attaching the client secret store" : "") +
+      (code ? " (Cloudflare code " + code + ")" : "") + ".");
+  }
   console.log("Cloudflare Worker version " + version);
 } finally {
   rmSync(directory, { recursive: true, force: true });
