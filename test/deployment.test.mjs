@@ -1,3 +1,4 @@
+import { bindings, custos, provider, signIn } from "./owner-fixture.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
@@ -15,7 +16,6 @@ import {
 
 test("owner enrollment, GitHub attestation, scoped issuance and run-bound revocation", async (t) => {
   const admin = "https://broker.example",
-    access = "https://team.cloudflareaccess.com",
     github = "https://token.actions.githubusercontent.com";
   const account = "a".repeat(32),
     repo = "fixture/custos",
@@ -23,8 +23,7 @@ test("owner enrollment, GitHub attestation, scoped issuance and run-bound revoca
     child = "synthetic_deploy_credential_456";
   const ghKeys = await generateKeyPair("RS256"),
     ownerKeys = await generateKeyPair("RS256");
-  const ghJwk = { ...(await exportJWK(ghKeys.publicKey)), kid: "github" },
-    ownerJwk = { ...(await exportJWK(ownerKeys.publicKey)), kid: "access" };
+  const ghJwk = { ...(await exportJWK(ghKeys.publicKey)), kid: "github" };
   const rule = {
     effect: "allow",
     resources: { ["com.cloudflare.api.account.zone." + "b".repeat(32)]: "*" },
@@ -64,8 +63,7 @@ test("owner enrollment, GitHub attestation, scoped issuance and run-bound revoca
       },
       bindings: {
         ADMIN_HOST: "broker.example",
-        ACCESS_ISSUER: access,
-        ACCESS_AUDIENCE: "admin",
+        ...bindings,
         ADMIN_ROLES: '{"owner":"owner","other":"operator"}',
         DEPLOYMENT_ACCOUNT_ID: account,
         KEYRING: JSON.stringify({
@@ -76,8 +74,7 @@ test("owner enrollment, GitHub attestation, scoped issuance and run-bound revoca
       outboundService: async (r) => {
         if (r.url === github + "/.well-known/jwks")
           return Response.json({ keys: [ghJwk] });
-        if (r.url === access + "/cdn-cgi/access/certs")
-          return Response.json({ keys: [ownerJwk] });
+        if (new URL(r.url).origin === custos) return provider(r);
         assert.equal(r.headers.get("Authorization"), "Bearer " + root);
         const url =
           "https://api.cloudflare.com/client/v4/accounts/" +
@@ -107,15 +104,7 @@ test("owner enrollment, GitHub attestation, scoped issuance and run-bound revoca
     }),
   );
   t.after(() => runtime.dispose());
-  const owner = async (sub) =>
-    new SignJWT({ email: "test@example.test" })
-      .setProtectedHeader({ alg: "RS256", kid: "access" })
-      .setSubject(sub)
-      .setIssuer(access)
-      .setAudience("admin")
-      .setIssuedAt()
-      .setExpirationTime("5m")
-      .sign(ownerKeys.privateKey);
+  const owner = sub => signIn(runtime,sub);
   const form = async (fields, sub = "owner", origin = admin) =>
     runtime.dispatchFetch(admin + "/v1/admin/deployments", {
       method: "POST",
@@ -123,7 +112,7 @@ test("owner enrollment, GitHub attestation, scoped issuance and run-bound revoca
       headers: {
         Origin: origin,
         "Content-Type": "application/x-www-form-urlencoded",
-        "Cf-Access-Jwt-Assertion": await owner(sub),
+        Cookie: await owner(sub),
       },
       body: new URLSearchParams(fields).toString(),
     });
@@ -147,7 +136,7 @@ test("owner enrollment, GitHub attestation, scoped issuance and run-bound revoca
   );
   const html = await (
     await runtime.dispatchFetch(admin + "/v1/admin/deployments", {
-      headers: { "Cf-Access-Jwt-Assertion": await owner("owner") },
+      headers: { Cookie: await owner("owner") },
     })
   ).text();
   assert.ok(html.includes(repo));

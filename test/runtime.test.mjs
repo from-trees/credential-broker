@@ -8,7 +8,7 @@ import { runInNewContext } from "node:vm";
 import { build } from "esbuild";
 import { convertV4MiniflareOptions, Miniflare } from "miniflare";
 import { withNativeCodexCache } from "../runtime/native-auth.mjs";
-import { exportJWK, generateKeyPair, SignJWT } from "jose";
+import { bindings, provider, signIn, flow, complete } from "./owner-fixture.mjs";
 
 const { outputFiles: [worker] } = await build({
   stdin: {
@@ -129,8 +129,7 @@ function start(dir, active = "first", outboundService, consoleEnabled = false, s
     resourcePersistencePath: dir || undefined,
     outboundService,
     bindings: {
-      ADMIN_HOST: "broker.example", ACCESS_ISSUER: "https://team.cloudflareaccess.com",
-      ACCESS_AUDIENCE: "test-audience", ADMIN_ROLES: '{"owner":"owner"}',
+      ADMIN_HOST: "broker.example", ...bindings, ADMIN_ROLES: '{"owner":"owner"}',
       KEYRING: JSON.stringify({ active, keys }),
       ...(sessionLimit ? { NATIVE_CODEX_SESSION_LIMIT: String(sessionLimit) } : {}),
       ...(consoleEnabled ? { NATIVE_CODEX_CONSOLE: "enabled", NATIVE_CODEX_OWNER_SUBJECT: "owner" } : {}),
@@ -223,29 +222,28 @@ test("outage backoff, expiry, revocation, and interrupted rotation fail closed",
   assert.equal((await disconnected.access("allowed-app")).kind, "denied");
 });
 
-test("signed Access credentials require the intended audience and an enrolled subject", async (t) => {
-  const issuer = "https://team.cloudflareaccess.com";
-  const { publicKey, privateKey } = await generateKeyPair("RS256");
-  const jwk = { ...await exportJWK(publicKey), kid: "synthetic-signing-key" };
-  const runtime = start(false, "first", async (request) => {
-    assert.equal(request.url, issuer + "/cdn-cgi/access/certs");
-    return Response.json({ keys: [jwk] });
-  });
+test("direct Custos sign-in verifies the transaction and the explicitly linked subject", async (t) => {
+  const runtime = start(false, "first", provider);
   t.after(() => runtime.dispose());
-  async function status(subject, audience) {
-    const assertion = await new SignJWT({ email: "owner@example.com" })
-      .setProtectedHeader({ alg: "RS256", kid: jwk.kid })
-      .setIssuer(issuer).setAudience(audience).setSubject(subject)
-      .setIssuedAt().setExpirationTime("5m").sign(privateKey);
-    return runtime.dispatchFetch("https://broker.example/v1/admin/status", {
-      headers: { "Cf-Access-Jwt-Assertion": assertion },
-    });
-  }
-  const accepted = await status("owner", "test-audience");
+  const status = cookie => runtime.dispatchFetch("https://broker.example/v1/admin/status", {headers:{Cookie:cookie}});
+  const owner = await signIn(runtime, "owner");
+  const accepted = await status(owner);
   assert.equal(accepted.status, 200);
-  assert.deepEqual(await accepted.json(), { enrollment: "unavailable", account: null, artifacts: "disabled" });
-  assert.equal((await status("employee", "test-audience")).status, 403);
-  assert.equal((await status("owner", "different-audience")).status, 403);
+  assert.deepEqual(await accepted.json(), { enrollment:"unavailable", account:null, artifacts:"disabled" });
+  for (const changes of [{sub:"unknown"},{aud:"other"},{iss:"https://other.example"},{nonce:"wrong"},
+    {email_verified:false},{email:"other@example.test"},{auth_time:1},{exp:1}]) {
+    assert.equal((await complete(runtime, await flow(runtime,"owner",changes))).status,403);
+  }
+  const first = await flow(runtime,"owner"), second = await flow(runtime,"owner");
+  assert.equal((await complete(runtime,{...first,cookie:second.cookie})).status,403);
+  first.callback.searchParams.set("iss","https://other.example");
+  assert.equal((await complete(runtime,first)).status,403);
+  assert.equal((await status(owner.slice(0,-5))).status,403);
+  assert.equal((await complete(runtime, await flow(runtime,"other"))).status,403);
+  const logout = await runtime.dispatchFetch("https://broker.example/auth/logout",{method:"POST",redirect:"manual",
+    headers:{Cookie:owner,Origin:"https://broker.example"}});
+  assert.match(logout.headers.get("set-cookie"), /Max-Age=0/);
+  assert.equal(logout.status,303);
 });
 
 function nativeAuth(version, subject = "synthetic-user") {
@@ -592,17 +590,13 @@ test("a queued request automatically reclaims a slot after the pool loses the ch
 });
 
 test("the owner can start the native console and alarms save enrollment and maintain its session", async (t) => {
-  const { publicKey, privateKey } = await generateKeyPair("RS256");
-  const jwk = { ...await exportJWK(publicKey), kid: "native-console-fixture" };
-  const runtime = start(false, "first", () => Response.json({ keys: [jwk] }), true);
+  const runtime = start(false, "first", provider, true);
   t.after(() => runtime.dispose());
-  const issuer = "https://team.cloudflareaccess.com";
-  const ownerAssertion = await new SignJWT({ email: "owner@example.com" })
-    .setProtectedHeader({ alg: "RS256", kid: jwk.kid }).setIssuer(issuer)
-    .setAudience("test-audience").setSubject("owner").setIssuedAt().setExpirationTime("5m").sign(privateKey);
+  const issuer = bindings.CREDENTIAL_NAMESPACE;
+  const ownerSession = await signIn(runtime,"owner");
   const admin = "https://broker.example";
   const consoleUrl = admin + "/v1/admin/native-console";
-  const headers = { "Cf-Access-Jwt-Assertion": ownerAssertion, Origin: admin };
+  const headers = { Cookie: ownerSession, Origin: admin };
   assert.equal((await runtime.dispatchFetch(consoleUrl, { method: "POST" })).status, 403);
   const accounts = await runtime.dispatchFetch(admin + "/", { headers });
   assert.equal(accounts.status, 200);

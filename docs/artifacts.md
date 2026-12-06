@@ -12,7 +12,7 @@ The private API is:
 - `issue({taskId, repository, deadline})` accepts a UUID, an enrolled `namespace/repo`, and a fixed absolute task deadline in epoch milliseconds. A successful result includes `remote`, `scope`, `expiresAt` in epoch milliseconds and the one-time plaintext `token`. A second call with the same identity revokes the previous grant before issuing its replacement. The deadline can be at most one hour away. Serialize repository operations within a task and reuse the returned token until replacement is needed.
 - `close(taskId)` makes the task ineligible for further issuance and revokes its active grant. If Cloudflare cannot confirm revocation, the Durable Object retries until the token expires. The task deadline provides cleanup for an interrupted caller. A closed task remains fenced for 24 hours.
 
-The broker records token IDs and expiry for cleanup and keeps up to 32 lifecycle events per task for 24 hours after closure. Plaintext tokens are returned only through the authorized RPC. The Access-protected status endpoint reports whether the provider policy and bindings are configured. It reports no repository metadata or credential data.
+The broker records token IDs and expiry for cleanup and keeps up to 32 lifecycle events per task for 24 hours after closure. Plaintext tokens are returned only through the authorized RPC. The authenticated status endpoint reports whether the provider policy and bindings are configured. It reports no repository metadata or credential data.
 
 ## Deployment inputs
 

@@ -3,13 +3,10 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { build } from "esbuild";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
-import { generateKeyPair, exportJWK, SignJWT } from "jose";
+import { bindings, custos, provider, signIn } from "./owner-fixture.mjs";
 
 test("owner enrolls and rotates one encrypted Resend credential; only the private mail binding sends", async (t) => {
-  const issuer = "https://team.cloudflareaccess.com",
-    host = "https://broker.example";
-  const { publicKey, privateKey } = await generateKeyPair("RS256");
-  const jwk = { ...(await exportJWK(publicKey)), kid: "test" };
+  const host = "https://broker.example";
   const module = await build({
     stdin: {
       resolveDir: process.cwd(),
@@ -36,8 +33,7 @@ test("owner enrolls and rotates one encrypted Resend credential; only the privat
           durableObjects: { SERVICE_CREDENTIALS: { className: "Fixture", useSQLite: true } },
           bindings: {
             ADMIN_HOST: "broker.example",
-            ACCESS_ISSUER: issuer,
-            ACCESS_AUDIENCE: "broker",
+            ...bindings,
             ADMIN_ROLES: JSON.stringify({ alice: "owner", bob: "operator" }),
             KEYRING: JSON.stringify({
               active: "primary",
@@ -45,7 +41,7 @@ test("owner enrolls and rotates one encrypted Resend credential; only the privat
             }),
           },
           outboundService: async (req) => {
-            if (req.url === issuer + "/cdn-cgi/access/certs") return Response.json({ keys: [jwk] });
+            if (new URL(req.url).origin === custos) return provider(req);
             assert.equal(req.url, "https://api.resend.com/emails");
             mail.push({
               auth: req.headers.get("authorization"),
@@ -68,24 +64,14 @@ test("owner enrolls and rotates one encrypted Resend credential; only the privat
   t.after(() => runtime.dispose());
   const client = await runtime.getWorker("client");
   const cred = (await runtime.getDurableObjectNamespace("SERVICE_CREDENTIALS", "broker")).getByName("resend");
-  const subject = async (sub) =>
-    new SignJWT({ email: sub + "@example.test" })
-      .setProtectedHeader({ alg: "RS256", kid: "test" })
-      .setSubject(sub)
-      .setIssuer(issuer)
-      .setAudience("broker")
-      .setIssuedAt()
-      .setExpirationTime("5m")
-      .sign(privateKey);
-  const owner = await subject("alice"),
-    operator = await subject("bob");
+  const owner = await signIn(runtime,"alice"), operator = await signIn(runtime,"bob");
   const form = (assertion, fields, origin = host) =>
     runtime.dispatchFetch(host + "/v1/admin/resend", {
       method: "POST",
       redirect: "manual",
       headers: {
         Origin: origin,
-        "Cf-Access-Jwt-Assertion": assertion,
+        Cookie: assertion,
         "Content-Type": "application/x-www-form-urlencoded",
       },
       body: new URLSearchParams(fields).toString(),
@@ -109,7 +95,7 @@ test("owner enrolls and rotates one encrypted Resend credential; only the privat
   assert.equal((await form(owner, fields, "https://elsewhere.example")).status, 403);
   assert.equal((await form(owner, fields)).status, 303);
   const page = await runtime.dispatchFetch(host + "/v1/admin/resend", {
-    headers: { "Cf-Access-Jwt-Assertion": owner },
+    headers: { Cookie: owner },
   });
   const html = await page.text();
   assert.match(html, /Configured/);

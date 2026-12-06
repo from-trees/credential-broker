@@ -32,16 +32,17 @@ jobs:
     env:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-      TF_VAR_cloudflare_account_id: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-      TF_VAR_broker_host: ${{ vars.BROKER_HOST }}
-      TF_VAR_owner_email: ${{ secrets.BROKER_OWNER_EMAIL }}
-      BROKER_ACCESS_ISSUER: ${{ vars.BROKER_ACCESS_ISSUER }}
+      BROKER_HOST: ${{ vars.BROKER_HOST }}
+      BROKER_CUSTOS_CLIENT_ID: ${{ vars.BROKER_CUSTOS_CLIENT_ID }}
+      BROKER_CUSTOS_LINKS: ${{ secrets.BROKER_CUSTOS_LINKS }}
+      BROKER_OWNER_EMAIL: ${{ secrets.BROKER_OWNER_EMAIL }}
+      BROKER_CREDENTIAL_NAMESPACE: ${{ vars.BROKER_CREDENTIAL_NAMESPACE }}
+      BROKER_RETIRE_ACCESS_APP_ID: ${{ vars.BROKER_RETIRE_ACCESS_APP_ID }}
       BROKER_CODEX_SESSION_LIMIT: ${{ vars.BROKER_CODEX_SESSION_LIMIT }}
       BROKER_ARTIFACTS_BINDINGS: ${{ secrets.BROKER_ARTIFACTS_BINDINGS }}
       BROKER_ARTIFACTS_POLICIES: ${{ secrets.BROKER_ARTIFACTS_POLICIES }}
       BROKER_KEYRING: ${{ secrets.BROKER_KEYRING }}
       BROKER_ADMIN_ROLES: ${{ secrets.BROKER_ADMIN_ROLES }}
-      TF_IN_AUTOMATION: 'true'
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
@@ -49,42 +50,22 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '24'
+      - run: npm install --global pnpm@11.25.0
+      - run: pnpm install --frozen-lockfile
+      - name: Verify direct Custos registration
+        run: node infra/production/verify-owner-login.mjs registration
+      - name: Deploy Worker
+        run: node infra/production/deploy-worker.mjs
       - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd
+        if: env.BROKER_RETIRE_ACCESS_APP_ID != ''
         with:
           terraform_version: 1.16.0
           terraform_wrapper: false
-      - run: npm install --global pnpm@11.25.0
-      - run: pnpm install --frozen-lockfile
-      - name: Validate required production configuration
-        run: |
-          for key in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID TF_VAR_broker_host TF_VAR_owner_email BROKER_ACCESS_ISSUER BROKER_ADMIN_ROLES; do
-            test -n "${!key}" || { echo "Missing production setting $key"; exit 1; }
-          done
-      - run: terraform -chdir=infra/production init -input=false
-      - name: Import existing Access application
-        run: node infra/production/import-existing-access.mjs
-      - name: Plan exact merge SHA
-        run: |
-          plan="$RUNNER_TEMP/credential-broker.tfplan"
-          terraform -chdir=infra/production plan -input=false -out="$plan" >"$RUNNER_TEMP/terraform-plan.log" 2>&1
-          if ! terraform -chdir=infra/production show -json "$plan" |
-            jq -e 'all(.resource_changes[]?; (.change.actions | index("delete")) == null)' >/dev/null; then
-            echo "Production Access plan must not delete or replace resources."
-            exit 1
-          fi
-      - name: Apply reviewed Access configuration
-        run: terraform -chdir=infra/production apply -input=false "$RUNNER_TEMP/credential-broker.tfplan" >"$RUNNER_TEMP/terraform-apply.log" 2>&1
-      - name: Deploy Worker
-        run: |
-          export BROKER_ACCESS_AUDIENCE="$(terraform -chdir=infra/production output -raw access_audience)"
-          node infra/production/deploy-worker.mjs
-      - name: Verify Access edge challenge
-        run: |
-          redirect="$(curl --silent --show-error --connect-timeout 10 --max-time 20 \
-            --retry 3 --retry-all-errors --output /dev/null --write-out '%{redirect_url}' \
-            "https://$TF_VAR_broker_host/")"
-          [[ "$redirect" == "$BROKER_ACCESS_ISSUER/cdn-cgi/access/login/"* ]]
-          echo "Verified unauthenticated Access challenge for $GITHUB_SHA."
+      - name: Retire the old Credentials sign-in gate after deployment
+        if: env.BROKER_RETIRE_ACCESS_APP_ID != ''
+        run: node infra/production/retire-access.mjs
+      - name: Verify owner sign-in reaches Custos
+        run: node infra/production/verify-owner-login.mjs redirect
       - name: Verify the machine ingress requires a job assertion
         run: |
           status="$(curl --silent --show-error --retry 10 --retry-all-errors --retry-delay 5 \

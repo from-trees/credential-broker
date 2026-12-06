@@ -39,8 +39,8 @@ jobs:
         with:
           terraform_version: 1.16.0
           terraform_wrapper: false
-      - run: terraform -chdir=infra/production fmt -check
-      - run: terraform -chdir=infra/production init -input=false
-      - run: terraform -chdir=infra/production validate
-      - run: node --check infra/production/import-existing-access.mjs
-      - run: node --check infra/production/deploy-worker.mjs
+      - run: terraform fmt -check -recursive infra
+      - run: terraform -chdir=infra/retire-access init -input=false -lockfile=readonly
+      - run: terraform -chdir=infra/retire-access validate
+      - run: node --test test/owner-login.test.mjs
+      - run: node --check infra/production/deploy-worker.mjs && node --check infra/production/retire-access.mjs
