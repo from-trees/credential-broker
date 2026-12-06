@@ -1,9 +1,11 @@
 import { base64url, createRemoteJWKSet, EncryptJWT, jwtDecrypt, jwtVerify, type JWTPayload } from "jose";
 
 export const issuer = "https://signin.from-trees.com";
+export const signedOutPath = "/signed-out";
 export const callbackPath = "/auth/callback";
 const sessionCookie = "__Host-credentials-session";
 const flowCookie = "__Host-credentials-login";
+const signedOutCookie = "__Host-credentials-signed-out";
 const week = 7 * 24 * 60 * 60;
 const keys = createRemoteJWKSet(new URL("/jwks", issuer), { timeoutDuration: 5000 });
 const encode = (value: string) => new TextEncoder().encode(value);
@@ -71,7 +73,10 @@ export async function identify(request: Request, env: OwnerBindings) {
     return session && identity(env, session.sub, session.email);
   } catch { return null; }
 }
-export async function beginLogin(env: OwnerBindings, returnTo: string) {
+export function signedOut(request: Request) {
+  return cookie(request, signedOutCookie) === "1";
+}
+export async function beginLogin(env: OwnerBindings, returnTo: string, reauthenticate: boolean) {
   try {
     const verifier = random(), state = random(), nonce = random();
     const challenge = base64url.encode(new Uint8Array(await crypto.subtle.digest("SHA-256", encode(verifier))));
@@ -79,6 +84,7 @@ export async function beginLogin(env: OwnerBindings, returnTo: string) {
     const url = new URL("/authorize", issuer);
     url.search = new URLSearchParams({ client_id: env.CUSTOS_CLIENT_ID!, redirect_uri: `https://${env.ADMIN_HOST}${callbackPath}`,
       response_type: "code", scope: "openid email", state, nonce, code_challenge: challenge, code_challenge_method: "S256" }).toString();
+    if (reauthenticate) url.searchParams.set("prompt", "login");
     const result = response(303, url.href);
     result.headers.append("Set-Cookie", flow);
     return result;
@@ -109,13 +115,15 @@ export async function finishLogin(request: Request, env: OwnerBindings) {
     if (remaining <= 0) throw Error();
     result = response(303, flow.returnTo);
     result.headers.append("Set-Cookie", await seal(env, sessionCookie, { sub: payload.sub, email: payload.email }, remaining));
+    result.headers.append("Set-Cookie", setCookie(signedOutCookie, "", 0));
   } catch { result = response(403); }
   result.headers.append("Set-Cookie", setCookie(flowCookie, "", 0));
   return result;
 }
 export function logout(request: Request) {
   if (request.headers.get("origin") !== new URL(request.url).origin) return response(403);
-  const result = response(303, "/");
+  const result = response(303, signedOutPath);
+  result.headers.append("Set-Cookie", setCookie(signedOutCookie, "1", week));
   result.headers.append("Set-Cookie", setCookie(sessionCookie, "", 0));
   result.headers.append("Set-Cookie", setCookie(flowCookie, "", 0));
   return result;

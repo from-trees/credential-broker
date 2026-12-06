@@ -5,7 +5,7 @@
 | `GET /` | Custos sign-in and a mapped local role | Mobile administrative status page |
 | `GET /v1/admin/status` | Credentials session and current local role | `{ "enrollment": "unavailable", "account": null }` in an empty installation |
 
-Browser navigation starts the Custos code flow. Custos returns to `GET /auth/callback`. The same-origin `POST /auth/logout` clears the Credentials session.
+Browser navigation starts the Custos code flow. Custos returns to `GET /auth/callback`. The same-origin `POST /auth/logout` clears the Credentials session and pending login, then shows a signed-out page. Subsequent browser visits show a sign-in link. Choosing it requests fresh authentication from Custos. Other apps keep their sessions.
 
 The status response may include provider, account label, health, authorized application IDs, version, expiry, next alarm, last renewal and recent fixed-code events. Time fields are Unix milliseconds. It never includes a credential or encryption key. Failed verification returns 403. Unrecognized paths return 404. Other methods return 405.
 
