@@ -2,6 +2,10 @@ import { WorkerEntrypoint } from "cloudflare:workers";
 import { createRemoteJWKSet, jwtVerify } from "jose";
 import { resendCredential, smallBody, validMailbox, type ServiceBindings } from "./service-credential";
 export { CustosMail, ServiceCredential } from "./service-credential";
+import { deploymentRequest, type DeploymentBindings } from "./deployment";
+import { deploymentAdmin, deploymentAudience } from "./deployment-policy";
+import { manageDeployments } from "./deployment-admin";
+export { DeploymentLease } from "./deployment";
 import { Credential } from "./credential";
 import { nativeCredential, nativeSessionLimit, type NativeCodexBindings } from "./native-codex";
 
@@ -11,7 +15,7 @@ export { ArtifactsLease, MetisArtifactsExecution, MetisArtifactsPublisher } from
 export { Credential };
 export { NativeCodexPool } from "./native-pool";
 export { NativeCodexCredential, NativeCodexRunner } from "./native-codex";
-interface Env extends NativeCodexBindings, ArtifactsBindings, ServiceBindings {
+interface Env extends NativeCodexBindings, ArtifactsBindings, DeploymentBindings {
   CREDENTIALS: DurableObjectNamespace<Credential>;
   ADMIN_HOST?: string;
   ACCESS_ISSUER?: string;
@@ -217,18 +221,22 @@ async function manageResend(request: Request, env: Env, subject: string) {
 export default class Broker extends WorkerEntrypoint<Env> {
   async fetch(request: Request) {
     const url = new URL(request.url);
+    if (url.origin === deploymentAudience) return deploymentRequest(request, this.env);
     if (url.protocol !== "https:" || url.host !== this.env.ADMIN_HOST) return reply("Not found", 404);
-    if (request.method !== "GET" && (request.method !== "POST" || (url.pathname !== consolePath && url.pathname !== mailPath))) {
+    if (request.method !== "GET" && (request.method !== "POST" || (url.pathname !== consolePath && url.pathname !== mailPath && url.pathname !== deploymentAdmin))) {
       return reply("Method not allowed", 405);
     }
-    if (url.pathname !== "/" && url.pathname !== "/v1/admin/status" && url.pathname !== consolePath && url.pathname !== mailPath) {
+    if (url.pathname !== "/" && url.pathname !== "/v1/admin/status" && url.pathname !== consolePath && url.pathname !== mailPath && url.pathname !== deploymentAdmin) {
       return reply("Not found", 404);
     }
     const identity = await identify(request, this.env);
     if (!identity) return reply("Access denied", 403);
-    if (url.pathname === mailPath) {
+    if (url.pathname === mailPath || url.pathname === deploymentAdmin) {
       if (identity.role !== "owner") return reply("Access denied", 403);
-      try { return await manageResend(request, this.env, identity.subject); } catch { return reply("Credential service unavailable", 503); }
+      try {
+        return url.pathname === mailPath ? await manageResend(request, this.env, identity.subject) :
+          await manageDeployments(request, this.env, identity.subject, page, reply);
+      } catch { return reply("Credential service unavailable", 503); }
     }
     const limit = nativeSessionLimit(this.env);
     const slot = Number(url.searchParams.get("slot") ?? "1");
@@ -279,7 +287,7 @@ export default class Broker extends WorkerEntrypoint<Env> {
               sessionLossDescription(session.lastResolvedLoss) + "</details>" : "") + "</div>").join("");
         // The browser needs the same-origin form POST's Origin for the CSRF check.
         return reply(page(description, "Codex · ChatGPT Business", identity.role === "owner" ?
-          '<section><h2>Resend</h2><a href="' + mailPath + '">Manage sending credential</a></section>' : ""), 200, "text/html; charset=utf-8", { referrerPolicy: "same-origin" });
+          '<section><h2>Resend</h2><a href="' + mailPath + '">Manage sending credential</a></section><section><h2>GitHub deployments</h2><a href="' + deploymentAdmin + '">Manage deployment credentials and policies</a></section>' : ""), 200, "text/html; charset=utf-8", { referrerPolicy: "same-origin" });
       }
       const account = await this.env.CREDENTIALS.getByName(identity.namespace).status();
       return reply(JSON.stringify({

@@ -56,10 +56,10 @@ export const validMailbox = (value: unknown): value is string =>
   ) &&
   !/\s/.test(value);
 
-export async function smallBody(request: Request) {
+export async function smallBody(request: Request, limit = 4096) {
   const reader = request.body?.getReader();
   if (!reader) return null;
-  const buffer = new Uint8Array(4096);
+  const buffer = new Uint8Array(limit);
   let size = 0;
   for (;;) {
     const { done, value } = await reader.read();
