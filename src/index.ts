@@ -1,5 +1,5 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
-import { beginLogin, callbackPath, finishLogin, identify, logout, type OwnerBindings } from "./owner-login";
+import { beginLogin, callbackPath, finishLogin, identify, logout, signedOut, signedOutPath, type OwnerBindings } from "./owner-login";
 import { resendCredential, smallBody, validMailbox, type ServiceBindings } from "./service-credential";
 export { CustosMail, ServiceCredential } from "./service-credential";
 import { deploymentRequest, type DeploymentBindings } from "./deployment";
@@ -33,7 +33,7 @@ function reply(
   });
 }
 
-function page(contents: string, title = "Codex · ChatGPT Business", extra = "") { return `<!doctype html>
+function layout(heading: string, body: string) { return `<!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Credential Broker</title>
 <style>
@@ -51,11 +51,19 @@ button{font:inherit;color:white;background:#1e4936;border:0;border-radius:.5rem;
 #device-actions a{display:inline-block;padding:.7rem 0}
 pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#eef1ea;padding:1rem;border-radius:.5rem}
 </style>
-<header>Credential Broker</header><main><h1>Connected accounts</h1><section>
-<h2>${title}</h2>
-${contents}
-</section>${extra}<form action="/auth/logout" method="post"><button>Sign out</button></form></main></html>`; }
+<header>Credential Broker</header><main><h1>${heading}</h1>${body}</main></html>`; }
 
+function page(contents: string, title = "Codex · ChatGPT Business", extra = "") {
+  return layout("Connected accounts", `<section><h2>${title}</h2>
+${contents}
+</section>${extra}<form action="/auth/logout" method="post"><button>Sign out</button></form>`);
+}
+
+function signedOutPage(returnTo: string) {
+  const signIn = returnTo + (returnTo.includes("?") ? "&amp;" : "?") + "signin=1";
+  return reply(layout("You’re signed out of Credentials",
+    `<a href="${signIn}">Sign in to Credentials</a>`), 200, "text/html; charset=utf-8");
+}
 
 const consolePath = "/v1/admin/native-console";
 function consoleUrl(slot: number) { return slot === 1 ? consolePath : consolePath + "?slot=" + slot; }
@@ -149,7 +157,7 @@ poll();
     '<div id="device-actions" hidden><button id="copy-code" type="button">Copy code</button>' +
     '<a href="' + deviceApprovalUrl + '" target="_blank" rel="noopener noreferrer">Open OpenAI sign-in</a>' +
     '<p id="copy-status" role="status"></p></div>' +
-    '<p><a href="/">Connected accounts</a></p>' + script), 200, "text/html; charset=utf-8", { nonce });
+    '<p><a href="/">Connected accounts</a></p>' + script), 200, "text/html; charset=utf-8", { nonce, referrerPolicy: "same-origin" });
 }
 
 const mailPath = "/v1/admin/resend";
@@ -194,6 +202,10 @@ export default class Broker extends WorkerEntrypoint<Env> {
     if (url.protocol !== "https:" || url.host !== this.env.ADMIN_HOST) return reply("Not found", 404);
     if (url.pathname === callbackPath && request.method === "GET") return finishLogin(request, this.env);
     if (url.pathname === "/auth/logout" && request.method === "POST") return logout(request);
+    if (url.pathname === signedOutPath && request.method === "GET") {
+      if (await identify(request, this.env)) return new Response(null, { status: 303, headers: { Location: "/", "Cache-Control": "no-store" } });
+      return signedOutPage("/");
+    }
     if (request.method !== "GET" && (request.method !== "POST" || (url.pathname !== consolePath && url.pathname !== mailPath && url.pathname !== deploymentAdmin))) {
       return reply("Method not allowed", 405);
     }
@@ -204,7 +216,10 @@ export default class Broker extends WorkerEntrypoint<Env> {
     if (!identity) {
       if (request.method === "GET" && (url.pathname === "/" || request.headers.get("Sec-Fetch-Mode") === "navigate")) {
         const slot = url.searchParams.get("slot");
-        return beginLogin(this.env, url.pathname + (slot && /^\d{1,2}$/.test(slot) ? "?slot=" + slot : ""));
+        const returnTo = url.pathname + (slot && /^\d{1,2}$/.test(slot) ? "?slot=" + slot : "");
+        const loggedOut = signedOut(request);
+        if (loggedOut && url.searchParams.get("signin") !== "1") return signedOutPage(returnTo);
+        return beginLogin(this.env, returnTo, loggedOut);
       }
       return reply("Access denied", 403);
     }

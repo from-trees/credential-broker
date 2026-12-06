@@ -240,10 +240,56 @@ test("direct Custos sign-in verifies the transaction and the explicitly linked s
   assert.equal((await complete(runtime,first)).status,403);
   assert.equal((await status(owner.slice(0,-5))).status,403);
   assert.equal((await complete(runtime, await flow(runtime,"other"))).status,403);
-  const logout = await runtime.dispatchFetch("https://broker.example/auth/logout",{method:"POST",redirect:"manual",
-    headers:{Cookie:owner,Origin:"https://broker.example"}});
-  assert.match(logout.headers.get("set-cookie"), /Max-Age=0/);
-  assert.equal(logout.status,303);
+});
+
+test("sign-out stays on Credentials until the user explicitly starts a fresh Custos login", async (t) => {
+  const runtime = start(false, "first", provider);
+  t.after(() => runtime.dispose());
+  const host = "https://broker.example";
+  const owner = await signIn(runtime, "owner");
+  const get = (path, cookie = "") => runtime.dispatchFetch(host + path, {
+    redirect: "manual", headers: { Cookie: cookie },
+  });
+  const logout = origin => runtime.dispatchFetch(host + "/auth/logout", {
+    method: "POST", redirect: "manual", headers: { Cookie: owner, Origin: origin },
+  });
+  const page = await get("/", owner);
+  assert.match(await page.text(), /<form action="\/auth\/logout" method="post"><button>Sign out/);
+  assert.match(page.headers.get("Content-Security-Policy"), /form-action 'self'(?:;|$)/);
+  const denied = await logout("https://other.example");
+  assert.equal(denied.status, 403);
+  assert.equal(denied.headers.has("Set-Cookie"), false);
+
+  const ended = await logout(host);
+  assert.equal(ended.status, 303);
+  assert.equal(ended.headers.get("Location"), "/signed-out");
+  const cookies = ended.headers.getSetCookie();
+  for (const name of ["__Host-credentials-login", "__Host-credentials-session"]) {
+    assert.ok(cookies.some(c => c.startsWith(name + "=;") && c.endsWith("Max-Age=0")));
+  }
+  const marker = cookies.find(c => c.startsWith("__Host-credentials-signed-out=1;")).split(";")[0];
+  for (const path of ["/signed-out", "/"]) {
+    const result = await get(path, marker);
+    assert.equal(result.status, 200, path);
+    assert.equal(result.headers.get("Cache-Control"), "no-store");
+    assert.equal(result.headers.has("Location"), false);
+    assert.equal(result.headers.has("Set-Cookie"), false);
+    const html = await result.text();
+    assert.match(html, /signed out of Credentials/);
+    assert.doesNotMatch(html, /Connected accounts|<button>Sign out/);
+    const href = html.match(/<a href="([^"]+)">Sign in to Credentials/)[1].replaceAll("&amp;", "&");
+    const next = await get(href, marker);
+    assert.equal(next.status, 303);
+    const authorize = new URL(next.headers.get("Location"));
+    assert.equal(authorize.origin + authorize.pathname, "https://signin.from-trees.com/authorize");
+    assert.equal(authorize.searchParams.get("prompt"), "login");
+  }
+  assert.equal((await get("/v1/admin/status", marker)).status, 403);
+  assert.equal((await get("/signed-out")).status, 200);
+  const firstVisit = await get("/");
+  assert.equal(new URL(firstVisit.headers.get("Location")).searchParams.has("prompt"), false);
+  const finished = await complete(runtime, await flow(runtime, "owner"));
+  assert.ok(finished.headers.getSetCookie().some(c => c.startsWith("__Host-credentials-signed-out=;") && c.endsWith("Max-Age=0")));
 });
 
 function nativeAuth(version, subject = "synthetic-user") {
@@ -618,6 +664,7 @@ test("the owner can start the native console and alarms save enrollment and main
   }
   const page = await runtime.dispatchFetch(consoleUrl, { method: "POST", headers });
   assert.equal(page.status, 200);
+  assert.equal(page.headers.get("Referrer-Policy"), "same-origin");
   assert.match(page.headers.get("Content-Security-Policy"), /script-src 'nonce-/);
   assert.equal(page.headers.get("Cache-Control"), "no-store");
   const html = await page.text();
