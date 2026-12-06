@@ -26,9 +26,8 @@ if (host === exchangeHost) throw new Error("The deployment exchange requires a d
 config.routes = [host, exchangeHost].map(pattern => ({pattern, custom_domain:true}));
 config.vars = { DEPLOYMENT_ACCOUNT_ID: process.env.CLOUDFLARE_ACCOUNT_ID, ADMIN_HOST: host, CREDENTIAL_NAMESPACE: namespace, CUSTOS_CLIENT_ID: clientId };
 
-const store = process.env.BROKER_CUSTOS_STORE_ID;
-if (!/^[a-f0-9]{32}$/.test(store ?? "")) throw Error("Missing Credentials client secret store");
-config.secrets_store_secrets = [{ binding: "CUSTOS_CLIENT_SECRET", store_id: store, secret_name: "CREDENTIALS_CUSTOS_CLIENT" }];
+// Wrangler requires this already-enrolled private binding when uploading the new version.
+config.secrets = { required: ["CUSTOS_CLIENT_SECRET"] };
 
 const workerSecrets = { ADMIN_ROLES: roles, CUSTOS_IDENTITIES: JSON.stringify(identities) };
 // Production namespaces and application policy are supplied by the protected
@@ -96,8 +95,7 @@ try {
   if (deploy.status !== 0 || !version) {
     const diagnostics = (deploy.stderr ?? "") + (deploy.stdout ?? "");
     const code = /\bcode:\s*(\d{3,8})/i.exec(diagnostics)?.[1];
-    const binding = /secrets.store.*(?:permission|authorization)/i.test(diagnostics);
-    throw new Error("Wrangler deployment failed" + (binding ? " while attaching the client secret store" : "") +
+    throw new Error("Wrangler deployment failed" +
       (code ? " (Cloudflare code " + code + ")" : "") + ".");
   }
   console.log("Cloudflare Worker version " + version);

@@ -15,7 +15,7 @@ export interface OwnerBindings {
   ADMIN_ROLES?: string;
   CREDENTIAL_NAMESPACE?: string;
   CUSTOS_CLIENT_ID?: string;
-  CUSTOS_CLIENT_SECRET?: string | { get(): Promise<string> };
+  CUSTOS_CLIENT_SECRET?: string;
   CUSTOS_IDENTITIES?: string;
 }
 
@@ -32,15 +32,14 @@ function response(status: number, location?: string) {
   if (location) headers.set("Location", location);
   return new Response(status === 403 ? "Sign-in denied. Return to Credentials to sign in again." : null, { status, headers });
 }
-async function clientSecret(env: OwnerBindings) {
-  const binding = env.CUSTOS_CLIENT_SECRET;
-  const secret = typeof binding === "string" ? binding : await binding?.get();
+function clientSecret(env: OwnerBindings) {
+  const secret = env.CUSTOS_CLIENT_SECRET;
   if (!secret || secret.length < 32) throw Error("Owner sign-in unavailable");
   return secret;
 }
 async function cookieKey(env: OwnerBindings, purpose: string) {
   if (!env.ADMIN_HOST || !env.CUSTOS_CLIENT_ID) throw Error("Owner sign-in unavailable");
-  const material = await crypto.subtle.importKey("raw", encode(await clientSecret(env)), "HKDF", false, ["deriveBits"]);
+  const material = await crypto.subtle.importKey("raw", encode(clientSecret(env)), "HKDF", false, ["deriveBits"]);
   return new Uint8Array(await crypto.subtle.deriveBits({ name: "HKDF", hash: "SHA-256", salt: encode(env.ADMIN_HOST), info: encode(JSON.stringify(["credentials/v1", env.CUSTOS_CLIENT_ID, purpose])) }, material, 256));
 }
 async function seal(env: OwnerBindings, name: string, data: JWTPayload, seconds: number) {
@@ -96,7 +95,7 @@ export async function finishLogin(request: Request, env: OwnerBindings) {
         params.get("iss") !== issuer || params.get("state") !== flow.state || !code || !/^[\w-]{43}$/.test(code)) throw Error();
     const token = await fetch(issuer + "/token", {
       method: "POST", redirect: "manual", signal: AbortSignal.timeout(5000),
-      headers: { Authorization: "Basic " + btoa(encodeURIComponent(env.CUSTOS_CLIENT_ID!) + ":" + encodeURIComponent(await clientSecret(env))) },
+      headers: { Authorization: "Basic " + btoa(encodeURIComponent(env.CUSTOS_CLIENT_ID!) + ":" + encodeURIComponent(clientSecret(env))) },
       body: new URLSearchParams({ grant_type: "authorization_code", code, redirect_uri: `https://${env.ADMIN_HOST}${callbackPath}`, code_verifier: flow.verifier }),
     });
     if (!token.ok) throw Error();

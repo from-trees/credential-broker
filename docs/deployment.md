@@ -4,7 +4,7 @@ Wrangler deploys the Worker, custom domains and Durable Objects from a reviewed 
 
 ## Enroll an existing user
 
-1. Register a confidential identity client in Custos with the exact redirect URI `https://credentials.from-trees.com/auth/callback`, identity enabled and an empty resource list. Custos stores the SHA-256 digest of the client secret. Enroll the secret itself as `CREDENTIALS_CUSTOS_CLIENT` in the runtime secret store and bind it only to Credentials.
+1. Register a confidential identity client in Custos with the exact redirect URI `https://credentials.from-trees.com/auth/callback`, identity enabled and an empty resource list. Custos stores the SHA-256 digest of the client secret. Enroll the secret itself as `CUSTOS_CLIENT_SECRET` on Credentials using `wrangler versions secret put` with private stdin. This stages the secret without sending traffic to the staged version. The reviewed release inherits the required binding.
 2. Sign in as the intended user. Verify the ID token signature against Custos JWKS, the exact issuer and client audience, the transaction nonce, the subject and the verified email. Independently confirm the local account's subject and permissions using an existing authenticated session.
 3. In the protected production environment, add one entry to `BROKER_CUSTOS_LINKS` per approved user. Each key is the verified Custos subject. Its value has `email` and `subjectHash` fields. The latter is the lowercase hexadecimal SHA-256 of the UTF-8 local subject, with no newline. The release resolves that fingerprint against the existing role map and rejects duplicate or unknown local users. Removing a link denies that user's existing Credentials sessions at the next deployment.
 4. Keep the existing `BROKER_ADMIN_ROLES`, `BROKER_OWNER_EMAIL` and credential storage namespace. On the first migration, copy the previous namespace value verbatim from `BROKER_ACCESS_ISSUER` to `BROKER_CREDENTIAL_NAMESPACE`. It is an opaque storage key used to reopen existing records.
@@ -14,11 +14,11 @@ Wrangler deploys the Worker, custom domains and Durable Objects from a reviewed 
 | Setting | Purpose |
 | --- | --- |
 | `BROKER_HOST` | Exact owner console hostname |
-| `BROKER_CUSTOS_CLIENT_ID`, `BROKER_CUSTOS_STORE_ID` | Registered Credentials client and runtime store containing its key |
+| `BROKER_CUSTOS_CLIENT_ID` | Registered Credentials client ID |
 | `BROKER_CUSTOS_LINKS`, `BROKER_ADMIN_ROLES`, `BROKER_OWNER_EMAIL` | Protected manual mappings, existing role grants and approved owner email |
 | `BROKER_CREDENTIAL_NAMESPACE` | Original prefix for credential and native session storage |
 | `BROKER_CODEX_SESSION_LIMIT` | Optional container limit from 1 to 16, default 3 |
-| `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN` | Existing release account and deployment authorization, including permission to bind the runtime secret store |
+| `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN` | Existing release account and deployment authorization |
 
 ## First cutover
 
