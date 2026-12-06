@@ -1,6 +1,6 @@
 # Architecture
 
-The Worker verifies the Cloudflare Access assertion before resolving a status request. Credential owners are keyed by Access issuer, subject and provider. Role membership grants administrative access to one's own record. It grants no runtime permission.
+The owner's browser signs in at Custos. Cloudflare Access acts as the OIDC client and applies the Credentials application's owner email and login-method policy. The Worker verifies the resulting Access assertion before resolving a status request. Credential owners are keyed by Access issuer, subject and provider. Role membership grants administrative access to one's own record. It grants no runtime permission.
 
 Each SQLite-backed Durable Object owns one record. It serializes operations and persists an encrypted token set, expiry, next alarm, version, application policy and bounded event history. Alarms initiate renewal independently of clients. The adapter supplies the earliest appropriate refresh time and distinguishes definite retryable failures from potentially consumed grants. The adapter registry is empty in this revision.
 

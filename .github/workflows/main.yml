@@ -34,6 +34,7 @@ jobs:
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
       TF_VAR_cloudflare_account_id: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
       TF_VAR_broker_host: ${{ vars.BROKER_HOST }}
+      TF_VAR_custos_idp_id: ${{ vars.BROKER_CUSTOS_IDP_ID }}
       TF_VAR_owner_email: ${{ secrets.BROKER_OWNER_EMAIL }}
       BROKER_ACCESS_ISSUER: ${{ vars.BROKER_ACCESS_ISSUER }}
       BROKER_CODEX_SESSION_LIMIT: ${{ vars.BROKER_CODEX_SESSION_LIMIT }}
@@ -57,7 +58,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Validate required production configuration
         run: |
-          for key in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID TF_VAR_broker_host TF_VAR_owner_email BROKER_ACCESS_ISSUER BROKER_ADMIN_ROLES; do
+          for key in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID TF_VAR_broker_host TF_VAR_owner_email TF_VAR_custos_idp_id BROKER_ACCESS_ISSUER BROKER_ADMIN_ROLES; do
             test -n "${!key}" || { echo "Missing production setting $key"; exit 1; }
           done
       - run: terraform -chdir=infra/production init -input=false
@@ -72,19 +73,20 @@ jobs:
             echo "Production Access plan must not delete or replace resources."
             exit 1
           fi
+      - name: Check the registered Custos callback before switching owner login
+        run: |
+          set -o pipefail
+          terraform -chdir=infra/production show -json "$RUNNER_TEMP/credential-broker.tfplan" |
+            jq -er '.planned_values.root_module.resources[] | select(.address == "data.cloudflare_zero_trust_access_identity_provider.custos") | .values.config.client_id' |
+            node infra/production/verify-owner-login.mjs registration
       - name: Apply reviewed Access configuration
         run: terraform -chdir=infra/production apply -input=false "$RUNNER_TEMP/credential-broker.tfplan" >"$RUNNER_TEMP/terraform-apply.log" 2>&1
       - name: Deploy Worker
         run: |
           export BROKER_ACCESS_AUDIENCE="$(terraform -chdir=infra/production output -raw access_audience)"
           node infra/production/deploy-worker.mjs
-      - name: Verify Access edge challenge
-        run: |
-          redirect="$(curl --silent --show-error --connect-timeout 10 --max-time 20 \
-            --retry 3 --retry-all-errors --output /dev/null --write-out '%{redirect_url}' \
-            "https://$TF_VAR_broker_host/")"
-          [[ "$redirect" == "$BROKER_ACCESS_ISSUER/cdn-cgi/access/login/"* ]]
-          echo "Verified unauthenticated Access challenge for $GITHUB_SHA."
+      - name: Verify owner sign-in reaches Custos
+        run: node infra/production/verify-owner-login.mjs redirect
       - name: Verify the machine ingress requires a job assertion
         run: |
           status="$(curl --silent --show-error --retry 10 --retry-all-errors --retry-delay 5 \

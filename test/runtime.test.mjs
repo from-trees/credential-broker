@@ -232,10 +232,10 @@ test("signed Access credentials require the intended audience and an enrolled su
     return Response.json({ keys: [jwk] });
   });
   t.after(() => runtime.dispose());
-  async function status(subject, audience) {
+  async function status(subject, audience, assertionIssuer = issuer) {
     const assertion = await new SignJWT({ email: "owner@example.com" })
       .setProtectedHeader({ alg: "RS256", kid: jwk.kid })
-      .setIssuer(issuer).setAudience(audience).setSubject(subject)
+      .setIssuer(assertionIssuer).setAudience(audience).setSubject(subject)
       .setIssuedAt().setExpirationTime("5m").sign(privateKey);
     return runtime.dispatchFetch("https://broker.example/v1/admin/status", {
       headers: { "Cf-Access-Jwt-Assertion": assertion },
@@ -246,6 +246,7 @@ test("signed Access credentials require the intended audience and an enrolled su
   assert.deepEqual(await accepted.json(), { enrollment: "unavailable", account: null, artifacts: "disabled" });
   assert.equal((await status("employee", "test-audience")).status, 403);
   assert.equal((await status("owner", "different-audience")).status, 403);
+  assert.equal((await status("owner", "test-audience", "https://signin.from-trees.com")).status, 403);
 });
 
 function nativeAuth(version, subject = "synthetic-user") {

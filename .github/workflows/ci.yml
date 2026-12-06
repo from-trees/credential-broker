@@ -39,8 +39,13 @@ jobs:
         with:
           terraform_version: 1.16.0
           terraform_wrapper: false
-      - run: terraform -chdir=infra/production fmt -check
+      - run: terraform fmt -check -recursive infra
       - run: terraform -chdir=infra/production init -input=false
       - run: terraform -chdir=infra/production validate
+      - run: terraform -chdir=infra/production test
+      - name: Validate the Custos client registration
+        run: |
+          terraform -chdir=infra/custos-connector init -input=false -lockfile=readonly
+          terraform -chdir=infra/custos-connector test
       - run: node --check infra/production/import-existing-access.mjs
       - run: node --check infra/production/deploy-worker.mjs
