@@ -1,4 +1,5 @@
-import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
+import { DelegationStore } from "./delegation";
+import { WorkerEntrypoint } from "cloudflare:workers";
 import { keyring, type Envelope, type KeyBindings } from "./crypto";
 
 interface StoredCredential {
@@ -10,8 +11,8 @@ export interface ServiceBindings extends KeyBindings {
   SERVICE_CREDENTIALS: DurableObjectNamespace<ServiceCredential>;
 }
 
-// Each named object holds one credential. Only the broker owns the namespace.
-export class ServiceCredential extends DurableObject<KeyBindings> {
+// Existing single-credential objects keep their keys. Account catalogs use separate names in this private namespace.
+export class ServiceCredential extends DelegationStore {
   async status() {
     const saved = await this.ctx.storage.get<StoredCredential>("credential");
     return { version: saved?.version ?? 0, configured: !!saved?.encrypted };

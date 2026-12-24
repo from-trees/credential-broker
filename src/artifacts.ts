@@ -1,3 +1,4 @@
+import { acceptLease } from "./lease";
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 
 type Scope = "read" | "write";
@@ -183,15 +184,16 @@ export class ArtifactsLease extends DurableObject<ArtifactsBindings> {
         if ((await repo.info()).remote !== identity.target.remote) return denied;
         const grant = await repo.createToken(identity.target.scope, ttl);
         const expiresAt = Date.parse(grant.expiresAt);
-        try {
-          if (grant.scope !== identity.target.scope || !grant.id || !grant.plaintext ||
-              !Number.isFinite(expiresAt) || expiresAt <= Date.now() || expiresAt > identity.deadline) throw new Error();
-          state.token = { id: grant.id, expiresAt };
-          await this.record(state, "issued");
-        } catch {
-          await repo.revokeToken(grant.id).catch(() => {});
-          return unavailable;
-        }
+        await acceptLease(
+          { id: grant.id, value: grant.plaintext, scope: grant.scope, expiresAt },
+          identity.target.scope,
+          Math.min(identity.deadline, Date.now() + ttl * 1000),
+          (id) => repo.revokeToken(id),
+          async (id, expiresAt) => {
+            state.token = { id, expiresAt };
+            await this.record(state, "issued");
+          },
+        );
         return { kind: "granted", token: grant.plaintext, scope: grant.scope, expiresAt, remote: identity.target.remote };
       } catch {
         return unavailable;

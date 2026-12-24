@@ -12,6 +12,7 @@ pnpm verify
 ```
 
 - [Architecture](docs/architecture.md)
+- [Service credentials, observation API and enrollment](docs/service-credentials.md)
 - [Provider investigation](docs/codex.md)
 - [Security model](docs/security.md)
 - [Deployment](docs/deployment.md)

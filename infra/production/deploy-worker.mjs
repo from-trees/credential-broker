@@ -32,6 +32,9 @@ config.secrets = { required: ["CUSTOS_CLIENT_SECRET"] };
 const workerSecrets = { ADMIN_ROLES: roles, CUSTOS_IDENTITIES: JSON.stringify(identities) };
 // Production namespaces and application policy are supplied by the protected
 // deployment environment. Keep them out of the public Wrangler configuration.
+if (process.env.BROKER_SERVICE_ACCOUNTS) {
+  workerSecrets.SERVICE_ACCOUNTS = process.env.BROKER_SERVICE_ACCOUNTS;
+}
 const artifactBindings = process.env.BROKER_ARTIFACTS_BINDINGS;
 const artifactPolicies = process.env.BROKER_ARTIFACTS_POLICIES;
 if (artifactBindings || artifactPolicies) {
