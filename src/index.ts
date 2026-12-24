@@ -1,3 +1,5 @@
+import {runnerAdmin, manageRunnerFlag} from "./runner-flag";
+export {RunnerFlag} from "./runner-flag";
 import { manageServices, servicesPath } from "./service-admin";
 export { ServiceObservations } from "./service-access";
 import { WorkerEntrypoint } from "cloudflare:workers";
@@ -212,7 +214,7 @@ export default class Broker extends WorkerEntrypoint<Env> {
       if (await identify(request, this.env)) return new Response(null, { status: 303, headers: { Location: "/", "Cache-Control": "no-store" } });
       return signedOutPage("/");
     }
-    const ownerPage = [mailPath, deploymentAdmin, servicesPath, workspaceKeysPath].includes(url.pathname);
+    const ownerPage = [runnerAdmin, mailPath, deploymentAdmin, servicesPath, workspaceKeysPath].includes(url.pathname);
     if (request.method !== "GET" && (request.method !== "POST" || (url.pathname !== consolePath && !ownerPage))) {
       return reply("Method not allowed", 405);
     }
@@ -233,6 +235,10 @@ export default class Broker extends WorkerEntrypoint<Env> {
     if (ownerPage) {
       if (identity.role !== "owner") return reply("Access denied", 403);
       try {
+        if (url.pathname === runnerAdmin) {
+          const result=await manageRunnerFlag(request,this.env,identity.subject,page);
+          return typeof result==="string"?reply(result,200,"text/html; charset=utf-8",{referrerPolicy:"same-origin"}):result;
+        }
         if (url.pathname === servicesPath) return await manageServices(request, this.env, identity.subject, page, reply);
         if (url.pathname === workspaceKeysPath)
           return await manageWorkspaceKeys(request, this.env, identity.subject, this.env.DEPLOYMENT_ACCOUNT_ID, page, reply);
@@ -289,7 +295,7 @@ export default class Broker extends WorkerEntrypoint<Env> {
               sessionLossDescription(session.lastResolvedLoss) + "</details>" : "") + "</div>").join("");
         // The browser needs the same-origin form POST's Origin for the CSRF check.
         return reply(page(description, "Codex · ChatGPT Business", identity.role === "owner" ?
-          '<section><h2>Service credentials</h2><a href="' + servicesPath + '">Manage accounts and service access</a></section><section><h2>Resend</h2><a href="' + mailPath + '">Manage sending credential</a></section><section><h2>GitHub deployments</h2><a href="' + deploymentAdmin + '">Manage deployment credentials and policies</a></section><section><h2>Workspace OIDC</h2><a href="' + workspaceKeysPath + '">Install workspace encryption keys</a></section>' : ""), 200, "text/html; charset=utf-8", { referrerPolicy: "same-origin" });
+          '<section><h2>Service credentials</h2><a href="' + servicesPath + '">Manage accounts and service access</a><p><a href="' + runnerAdmin + '">CI runner access</a></p></section><section><h2>Resend</h2><a href="' + mailPath + '">Manage sending credential</a></section><section><h2>GitHub deployments</h2><a href="' + deploymentAdmin + '">Manage deployment credentials and policies</a></section><section><h2>Workspace OIDC</h2><a href="' + workspaceKeysPath + '">Install workspace encryption keys</a></section>' : ""), 200, "text/html; charset=utf-8", { referrerPolicy: "same-origin" });
       }
       const account = await this.env.CREDENTIALS.getByName(identity.namespace).status();
       return reply(JSON.stringify({

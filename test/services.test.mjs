@@ -4,7 +4,13 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { build } from "esbuild";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { generateKeyPair, exportJWK, SignJWT } from "jose";
-import { broker, bindings, custos, provider, signIn } from "./owner-fixture.mjs";
+import {
+  broker,
+  bindings,
+  custos,
+  provider,
+  signIn,
+} from "./owner-fixture.mjs";
 import { acceptLease } from "../src/lease.ts";
 
 test("a direct lease must be scoped and short lived, and is revoked on failed persistence", async () => {
@@ -41,8 +47,17 @@ const token = "synthetic_observation_bearer",
   replacement = "synthetic_rotated_credential";
 const { publicKey, privateKey } = await generateKeyPair("ES256");
 const jwk = { ...(await exportJWK(publicKey)), kid: "test" };
-const snapshot = { operation: "snapshot", workers: [{ name: "cabinitron-ci", known: [] }] };
-const instances = { operation: "instances", name: "cabinitron-ci", app, actor: "", cursor: "" };
+const snapshot = {
+  operation: "snapshot",
+  workers: [{ name: "cabinitron-ci", known: [] }],
+};
+const instances = {
+  operation: "instances",
+  name: "cabinitron-ci",
+  app,
+  actor: "",
+  cursor: "",
+};
 const endpoint = "https://credentials.internal/v1/observe",
   admin = broker + "/v1/admin/services";
 async function assertion(changes = {}) {
@@ -87,8 +102,16 @@ async function setup(t) {
         {
           name: "broker",
           compatibilityDate: "2026-07-30",
-          modules: [{ type: "ESModule", path: "broker.mjs", contents: bundle.outputFiles[0].text }],
-          durableObjects: { SERVICE_CREDENTIALS: { className: "Fixture", useSQLite: true } },
+          modules: [
+            {
+              type: "ESModule",
+              path: "broker.mjs",
+              contents: bundle.outputFiles[0].text,
+            },
+          ],
+          durableObjects: {
+            SERVICE_CREDENTIALS: { className: "Fixture", useSQLite: true },
+          },
           bindings: {
             ...bindings,
             ADMIN_HOST: "broker.example",
@@ -104,7 +127,8 @@ async function setup(t) {
             if (new URL(req.url).origin === custos) return provider(req);
             if (req.url === issuer + "/.well-known/jwks.json")
               return Response.json({ keys: [jwk] });
-            const root = "https://api.cloudflare.com/client/v4/accounts/" + account;
+            const root =
+              "https://api.cloudflare.com/client/v4/accounts/" + account;
             const path = req.url.slice(root.length);
             requests.push({
               url: req.url,
@@ -126,13 +150,32 @@ async function setup(t) {
             if (control.status !== 200)
               return new Response("provider-private-diagnostic", {
                 status: control.status,
-                headers: { "Retry-After": "91", Location: "https://elsewhere.example" },
+                headers: {
+                  "Retry-After": "91",
+                  Location: "https://elsewhere.example",
+                },
               });
+            if (path === "/flagship/apps/" + app)
+              return ok({ id: app, name: "Cabinitron" });
+            if (
+              path ===
+              "/flagship/apps/" + app + "/flags/ci-runner-concurrency"
+            ) {
+              if (req.method === "PUT") control.flag = await req.json();
+              return ok({
+                ...control.flag,
+                updated_at: "2026-11-12T12:00:00Z",
+              });
+            }
             if (path.endsWith("/deployments")) {
               if (control.hold) await control.hold();
               return ok({
                 deployments: [
-                  { id, created_on: "2026-01-01", versions: [{ version_id: id, percentage: 100 }] },
+                  {
+                    id,
+                    created_on: "2026-01-01",
+                    versions: [{ version_id: id, percentage: 100 }],
+                  },
                 ],
               });
             }
@@ -158,7 +201,10 @@ async function setup(t) {
                 {
                   name: "cabinitron-ci-sandbox",
                   id: app,
-                  configuration: { image: "registry/image:1", env: "sensitive" },
+                  configuration: {
+                    image: "registry/image:1",
+                    env: "sensitive",
+                  },
                   health: { instances: { active: 2 }, summary: "healthy" },
                 },
               ]);
@@ -172,7 +218,10 @@ async function setup(t) {
             };
             if (path.endsWith("/instances/" + actor)) return ok(instance);
             if (path.includes("/instances-v2?per_page=20"))
-              return ok([instance, { ...instance, application_id: id }], "cursor+2");
+              return ok(
+                [instance, { ...instance, application_id: id }],
+                "cursor+2",
+              );
             return new Response(null, { status: 500 });
           },
         },
@@ -180,8 +229,12 @@ async function setup(t) {
           name: "client",
           compatibilityDate: "2026-07-30",
           modules: true,
-          script: "export default {fetch(req,env){return env.OBS.fetch(req)}}",
-          serviceBindings: { OBS: { name: "broker", entrypoint: "ServiceObservations" } },
+          script:
+            "export default {fetch(req,env){return new URL(req.url).pathname==='/v1/runner-flag'?env.FLAG.fetch(req):env.OBS.fetch(req)}}",
+          serviceBindings: {
+            FLAG: { name: "broker", entrypoint: "RunnerFlag" },
+            OBS: { name: "broker", entrypoint: "ServiceObservations" },
+          },
         },
       ],
     }),
@@ -195,9 +248,9 @@ async function setup(t) {
     operator = await signIn(runtime, "bob");
   const screen = async () =>
     (await runtime.dispatchFetch(admin, { headers: { Cookie: owner } })).text();
-  const post = async (fields, cookie = owner, origin = broker) =>
+  const post = async (fields, cookie = owner, origin = broker, path = admin) =>
     (
-      await runtime.dispatchFetch(admin, {
+      await runtime.dispatchFetch(path, {
         method: "POST",
         redirect: "manual",
         headers: {
@@ -208,7 +261,12 @@ async function setup(t) {
         body: new URLSearchParams(fields).toString(),
       })
     ).status;
-  const call = async (query = snapshot, claims = {}, url = endpoint, method = "POST") => {
+  const call = async (
+    query = snapshot,
+    claims = {},
+    url = endpoint,
+    method = "POST",
+  ) => {
     const res = await client.fetch(url, {
       method,
       headers: {
@@ -218,7 +276,10 @@ async function setup(t) {
       body: JSON.stringify(query),
     });
     const raw = await res.text();
-    assert.doesNotMatch(raw, /synthetic|diagnostic|sensitive|unrelated|PRIVATE|SENSITIVE/);
+    assert.doesNotMatch(
+      raw,
+      /synthetic|diagnostic|sensitive|unrelated|PRIVATE|SENSITIVE/,
+    );
     return JSON.parse(raw);
   };
   const enroll = { revision: 0, action: "save", name: "Observer", key: token };
@@ -237,26 +298,60 @@ async function setup(t) {
     assert.equal(await post(fields), 303);
     return fields;
   };
-  return { requests, store, post, screen, operator, call, control, enroll, grant, runtime };
+  return {
+    requests,
+    store,
+    post,
+    screen,
+    operator,
+    call,
+    control,
+    enroll,
+    grant,
+    runtime,
+  };
 }
 
 test("Custos owner only, deny by default, reject forged identities, scope escalation and other ingress", async (t) => {
-  const { post, operator, call, control, enroll, grant, requests, runtime, store } = await setup(t);
+  const {
+    post,
+    operator,
+    call,
+    control,
+    enroll,
+    grant,
+    requests,
+    runtime,
+    store,
+  } = await setup(t);
   assert.equal(await post(enroll, operator), 403);
   assert.equal(await post(enroll, undefined, "https://untrusted.example"), 403);
-  assert.equal((await runtime.dispatchFetch(admin, { headers: { Cookie: operator } })).status, 403);
+  assert.equal(
+    (await runtime.dispatchFetch(admin, { headers: { Cookie: operator } }))
+      .status,
+    403,
+  );
   assert.equal((await runtime.dispatchFetch(endpoint)).status, 404);
   assert.equal((await call()).issue, "not_enrolled");
   control.inactive = true;
   assert.equal(await post(enroll), 422);
   control.inactive = false;
   const fields = await grant();
-  assert.equal(await post({ ...fields, permission: "publish", revision: 2 }), 400);
+  assert.equal(
+    await post({ ...fields, permission: "publish", revision: 2 }),
+    400,
+  );
   assert.equal(await post({ ...fields, resource: "other", revision: 2 }), 400);
   assert.equal(await post({ ...fields, revision: 2 }), 409);
   const before = requests.length;
-  assert.equal((await call(snapshot, {}, endpoint + "/secondary")).issue, "not_enrolled");
-  assert.equal((await call(snapshot, {}, endpoint + "/unknown")).issue, "unauthorized");
+  assert.equal(
+    (await call(snapshot, {}, endpoint + "/secondary")).issue,
+    "not_enrolled",
+  );
+  assert.equal(
+    (await call(snapshot, {}, endpoint + "/unknown")).issue,
+    "unauthorized",
+  );
   for (const changes of [
     { iss: issuer + "2" },
     { sub: "worker:" + other, worker_id: other },
@@ -278,20 +373,31 @@ test("Custos owner only, deny by default, reject forged identities, scope escala
   ]) {
     assert.equal((await call(q)).issue, "unauthorized");
   }
-  assert.equal((await call(snapshot, {}, endpoint + "?url=other")).issue, "unauthorized");
-  assert.equal((await call(snapshot, {}, endpoint, "DELETE")).issue, "unauthorized");
+  assert.equal(
+    (await call(snapshot, {}, endpoint + "?url=other")).issue,
+    "unauthorized",
+  );
+  assert.equal(
+    (await call(snapshot, {}, endpoint, "DELETE")).issue,
+    "unauthorized",
+  );
   assert.equal(requests.length, before);
   assert.equal((await call({ ...instances, app: id })).issue, "unauthorized");
   assert.ok(!requests.some((r) => r.url.includes("/instances")));
   assert.ok(
-    (await store.catalog()).events.some((e) => e.outcome === "unauthorized" && e.count > 1),
+    (await store.catalog()).events.some(
+      (e) => e.outcome === "unauthorized" && e.count > 1,
+    ),
   );
 });
 
 test("one encrypted secret, independent grants, safe pages, immutable metadata, revoke and disconnect", async (t) => {
   const { post, call, grant, requests, store, screen } = await setup(t);
   const fields = await grant();
-  assert.equal(await post({ ...fields, revision: 2, consumer: other, label: "other" }), 303);
+  assert.equal(
+    await post({ ...fields, revision: 2, consumer: other, label: "other" }),
+    303,
+  );
   assert.equal((await store.catalog()).records.length, 1);
   const result = await call();
   assert.equal(result.issue, undefined);
@@ -306,7 +412,10 @@ test("one encrypted secret, independent grants, safe pages, immutable metadata, 
   assert.equal(result.apps.length, 1);
   assert.equal(result.apps[0].active, 2);
   assert.equal(result.apps[0].health, "healthy");
-  const warm = await call({ ...snapshot, workers: [{ name: "cabinitron-ci", known: [id] }] });
+  const warm = await call({
+    ...snapshot,
+    workers: [{ name: "cabinitron-ci", known: [id] }],
+  });
   assert.deepEqual(warm.workers[0].versions, [{ id, percentage: 100 }]);
   assert.equal(requests.filter((r) => r.url.includes("/versions/")).length, 1);
   const page = await call(instances);
@@ -321,30 +430,48 @@ test("one encrypted secret, independent grants, safe pages, immutable metadata, 
       (r) =>
         r.method === "GET" &&
         r.auth === "Bearer " + token &&
-        r.url.startsWith("https://api.cloudflare.com/client/v4/accounts/" + account + "/"),
+        r.url.startsWith(
+          "https://api.cloudflare.com/client/v4/accounts/" + account + "/",
+        ),
     ),
   );
   assert.doesNotMatch(await screen(), /synthetic|diagnostic/);
-  assert.match(await screen(), /Recent successful Cloudflare reads.*deployments/);
+  assert.match(
+    await screen(),
+    /Recent successful Cloudflare reads.*deployments/,
+  );
   assert.equal(page.reads, undefined);
-  assert.doesNotMatch(JSON.stringify([...(await store.dump())]), /synthetic|diagnostic/);
+  assert.doesNotMatch(
+    JSON.stringify([...(await store.dump())]),
+    /synthetic|diagnostic/,
+  );
   const g = (await store.catalog()).grants[0];
   assert.equal(
-    await post({ action: "revoke", record: g.credential, grant: g.id, revision: 3 }),
+    await post({
+      action: "revoke",
+      record: g.credential,
+      grant: g.id,
+      revision: 3,
+    }),
     303,
   );
   assert.equal((await call()).issue, "unauthorized");
   assert.equal(
-    (await call(snapshot, { worker_id: other, sub: "worker:" + other })).workers.length,
+    (await call(snapshot, { worker_id: other, sub: "worker:" + other })).workers
+      .length,
     1,
   );
-  assert.equal(await post({ action: "disconnect", revision: 4, record: g.credential }), 303);
+  assert.equal(
+    await post({ action: "disconnect", revision: 4, record: g.credential }),
+    303,
+  );
   assert.equal((await store.catalog()).grants.length, 0);
   assert.equal((await call()).issue, "not_enrolled");
 });
 
 test("safe provider failures, redirect containment, backoff, expiration and concurrent rotation", async (t) => {
-  const { call, post, grant, store, requests, control, enroll } = await setup(t);
+  const { call, post, grant, store, requests, control, enroll } =
+    await setup(t);
   const { record } = await grant();
   for (const [status, issue] of [
     [401, "expired"],
@@ -373,7 +500,10 @@ test("safe provider failures, redirect containment, backoff, expiration and conc
   const pending = call();
   await started.promise;
   try {
-    assert.equal(await post({ ...enroll, record, key: replacement, revision: 2 }), 303);
+    assert.equal(
+      await post({ ...enroll, record, key: replacement, revision: 2 }),
+      303,
+    );
   } finally {
     resume.resolve();
   }
@@ -384,4 +514,50 @@ test("safe provider failures, redirect containment, backoff, expiration and conc
   const before = requests.length;
   assert.equal((await call()).issue, "expired");
   assert.equal(requests.length, before);
+});
+
+test("only the enrolled review Worker can change the global numeric default", async (t) => {
+  const { post, operator, call, control, requests } = await setup(t);
+  const path = broker + "/v1/admin/runner-flag",
+    url = "https://credentials.internal/v1/runner-flag",
+    claims = { aud: "https://credentials.from-trees.com/runner-flag/v1" };
+  const fields = { action: "save", version: 0, worker, app, token };
+  assert.equal(await post(fields, operator, broker, path), 403);
+  assert.equal(await post(fields, undefined, broker, path), 303);
+  const query = { operation: "read" };
+  const revision = "2026-11-12T12:00:00Z";
+  const save = { operation: "set", revision, value: 6, expected: 2 };
+  control.flag = {
+    key: "ci-runner-concurrency",
+    enabled: true,
+    rules: [],
+    variations: { two: 2, six: 6 },
+    default_variation: "two",
+    metadata: { scope: "global" },
+    description: "runner",
+  };
+  for (const [q, c] of [
+    [query, {}],
+    [query, { ...claims, execution: "preview" }],
+    [query, { ...claims, worker_id: other, sub: "worker:" + other }],
+    [{ ...save, key: "other" }, claims],
+    [{ ...save, value: 1.5 }, claims],
+  ]) {
+    assert.equal((await call(q, c, url)).issue, "unauthorized");
+  }
+  assert.deepEqual(await call(query, claims, url), { value: 2, revision });
+  assert.deepEqual(await call(save, claims, url), { value: 6, revision });
+  assert.equal(control.flag.default_variation, "six");
+  assert.deepEqual(control.flag.metadata, { scope: "global" });
+  assert.equal((await call(save, claims, url)).issue, "conflict");
+  control.flag.rules = [{}];
+  assert.equal((await call(query, claims, url)).issue, "unavailable");
+  control.status = 429;
+  assert.equal((await call(save, claims, url)).issue, "unavailable");
+  assert.equal(requests.filter((x) => x.method === "PUT").length, 1);
+  assert.equal(
+    await post({ action: "disconnect", version: 1 }, undefined, broker, path),
+    303,
+  );
+  assert.equal((await call(query, claims, url)).issue, "unauthorized");
 });

@@ -32,9 +32,9 @@ export function accounts(env: AccessEnv) {
 }
 export const directory = (env: ServiceBindings, account: string) =>
   env.SERVICE_CREDENTIALS.getByName("services/cloudflare/" + account);
-const audience = "https://credentials.from-trees.com/observations/v1";
+const observationAudience = "https://credentials.from-trees.com/observations/v1";
 let verifier: { issuer: string; keys: ReturnType<typeof createRemoteJWKSet> } | undefined;
-async function authenticate(account: string, request: Request) {
+export async function authenticate(account: string, request: Request, audience = observationAudience) {
   const token = request.headers.get("Authorization")?.match(/^Bearer ([\w.-]{1,4096})$/)?.[1];
   if (!token) return null;
   const issuer = "https://oidc.cloudflare.com/accounts/" + account;
