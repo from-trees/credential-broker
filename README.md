@@ -20,3 +20,9 @@ pnpm verify
 - [GitHub deployment credentials](docs/github-deployments.md)
 
 Apache License 2.0.
+
+### Cabinitron CI runner access
+
+After a separately approved release, a Credentials owner opens **CI runner access** and enrolls the deployed review Worker ID, the Cabinitron Flagship app ID and a dedicated token with Flagship Read and Write restricted to that app. The encrypted record is independent of read-only deployment grants. Rotate by replacing it or disconnect to deny further access. The owner form verifies app identity without mutating flags. It cannot attest to the token's full policy.
+
+Only the private RunnerFlag entrypoint accepts a deployed Worker assertion for the runner-flag audience. It supports reading the single numeric default and replacing it after comparing both the expected value and provider update timestamp. The review scheduler serializes Code edits. Cloudflare's read and replacement requests are separate, so coordinate direct dashboard edits with Code operators. No rule, app, provider path or credential is accepted from Code. No credential is returned.
