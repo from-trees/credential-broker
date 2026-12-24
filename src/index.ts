@@ -1,3 +1,5 @@
+import { manageServices, servicesPath } from "./service-admin";
+export { ServiceObservations } from "./service-access";
 import { WorkerEntrypoint } from "cloudflare:workers";
 import { beginLogin, callbackPath, finishLogin, identify, logout, signedOut, signedOutPath, type OwnerBindings } from "./owner-login";
 import { resendCredential, smallBody, validMailbox, type ServiceBindings } from "./service-credential";
@@ -51,11 +53,14 @@ button{font:inherit;color:white;background:#1e4936;border:0;border-radius:.5rem;
 #device-actions button{margin:0 .6rem 0 0}
 #device-actions a{display:inline-block;padding:.7rem 0}
 pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#eef1ea;padding:1rem;border-radius:.5rem}
+.services{overflow-wrap:anywhere}.services details{margin-top:1rem}
+.services summary{cursor:pointer;color:#1e4936;font-weight:600}
+.services input,.services select{max-width:100%;box-sizing:border-box;font:inherit}
 </style>
 <header>Credential Broker</header><main><h1>${heading}</h1>${body}</main></html>`; }
 
 function page(contents: string, title = "Codex · ChatGPT Business", extra = "") {
-  return layout("Connected accounts", `<section><h2>${title}</h2>
+  return layout("Connected accounts", `<section${title === "Service credentials" ? ' class="services"' : ""}><h2>${title}</h2>
 ${contents}
 </section>${extra}<form action="/auth/logout" method="post"><button>Sign out</button></form>`);
 }
@@ -207,10 +212,11 @@ export default class Broker extends WorkerEntrypoint<Env> {
       if (await identify(request, this.env)) return new Response(null, { status: 303, headers: { Location: "/", "Cache-Control": "no-store" } });
       return signedOutPage("/");
     }
-    if (request.method !== "GET" && (request.method !== "POST" || (url.pathname !== consolePath && url.pathname !== mailPath && url.pathname !== deploymentAdmin && url.pathname !== workspaceKeysPath))) {
+    const ownerPage = [mailPath, deploymentAdmin, servicesPath, workspaceKeysPath].includes(url.pathname);
+    if (request.method !== "GET" && (request.method !== "POST" || (url.pathname !== consolePath && !ownerPage))) {
       return reply("Method not allowed", 405);
     }
-    if (url.pathname !== "/" && url.pathname !== "/v1/admin/status" && url.pathname !== consolePath && url.pathname !== mailPath && url.pathname !== deploymentAdmin && url.pathname !== workspaceKeysPath) {
+    if (url.pathname !== "/" && url.pathname !== "/v1/admin/status" && url.pathname !== consolePath && !ownerPage) {
       return reply("Not found", 404);
     }
     const identity = await identify(request, this.env);
@@ -224,9 +230,10 @@ export default class Broker extends WorkerEntrypoint<Env> {
       }
       return reply("Access denied", 403);
     }
-    if (url.pathname === mailPath || url.pathname === deploymentAdmin || url.pathname === workspaceKeysPath) {
+    if (ownerPage) {
       if (identity.role !== "owner") return reply("Access denied", 403);
       try {
+        if (url.pathname === servicesPath) return await manageServices(request, this.env, identity.subject, page, reply);
         if (url.pathname === workspaceKeysPath)
           return await manageWorkspaceKeys(request, this.env, identity.subject, this.env.DEPLOYMENT_ACCOUNT_ID, page, reply);
         return url.pathname === mailPath ? await manageResend(request, this.env, identity.subject) :
@@ -282,7 +289,7 @@ export default class Broker extends WorkerEntrypoint<Env> {
               sessionLossDescription(session.lastResolvedLoss) + "</details>" : "") + "</div>").join("");
         // The browser needs the same-origin form POST's Origin for the CSRF check.
         return reply(page(description, "Codex · ChatGPT Business", identity.role === "owner" ?
-          '<section><h2>Resend</h2><a href="' + mailPath + '">Manage sending credential</a></section><section><h2>GitHub deployments</h2><a href="' + deploymentAdmin + '">Manage deployment credentials and policies</a></section><section><h2>Workspace OIDC</h2><a href="' + workspaceKeysPath + '">Install workspace encryption keys</a></section>' : ""), 200, "text/html; charset=utf-8", { referrerPolicy: "same-origin" });
+          '<section><h2>Service credentials</h2><a href="' + servicesPath + '">Manage accounts and service access</a></section><section><h2>Resend</h2><a href="' + mailPath + '">Manage sending credential</a></section><section><h2>GitHub deployments</h2><a href="' + deploymentAdmin + '">Manage deployment credentials and policies</a></section><section><h2>Workspace OIDC</h2><a href="' + workspaceKeysPath + '">Install workspace encryption keys</a></section>' : ""), 200, "text/html; charset=utf-8", { referrerPolicy: "same-origin" });
       }
       const account = await this.env.CREDENTIALS.getByName(identity.namespace).status();
       return reply(JSON.stringify({
