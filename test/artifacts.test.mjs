@@ -45,6 +45,7 @@ const fixtureSource = `
   export class Fixture extends WorkerEntrypoint {
     seed(name) { return this.env.ARTIFACTS_REPOS_TEST.create(name); }
     health() { return artifactsHealth(this.env); }
+    registration() { return this.env.SERVICE_CREDENTIALS.getByName("codex-git/default/synthetic").current(); }
   }
 `;
 
@@ -185,8 +186,7 @@ test("Worker service bindings enforce task/repository permissions using native A
   assert.equal((await submit(0, "generate", owner, broker, "default/unlisted")).status, 400);
   assert.equal((await submit(0, "register")).status, 400);
   const key = await generate(0);
-  const registrations = await runtime.getDurableObjectNamespace("SERVICE_CREDENTIALS", "broker");
-  const saved = await registrations.getByName("codex-git/default/synthetic").current();
+  const saved = await call("FIXTURE", "registration");
   assert.deepEqual(saved, {
     clientSha256: createHash("sha256").update(key).digest("hex"),
     binding: "ARTIFACTS_REPOS_TEST", remote: expected("synthetic"),
