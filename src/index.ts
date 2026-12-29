@@ -14,7 +14,7 @@ export { DeploymentLease } from "./deployment";
 import { Credential } from "./credential";
 import { nativeCredential, nativeSessionLimit, type NativeCodexBindings } from "./native-codex";
 
-import { artifactsHealth, type ArtifactsBindings } from "./artifacts";
+import { artifactsGit, artifactsHealth, type ArtifactsBindings } from "./artifacts";
 
 export { ArtifactsLease, MetisArtifactsExecution, MetisArtifactsPublisher } from "./artifacts";
 export { Credential };
@@ -208,6 +208,7 @@ export default class Broker extends WorkerEntrypoint<Env> {
     const url = new URL(request.url);
     if (url.origin === deploymentAudience) return deploymentRequest(request, this.env);
     if (url.protocol !== "https:" || url.host !== this.env.ADMIN_HOST) return reply("Not found", 404);
+    if (url.pathname.startsWith("/git/")) return artifactsGit(request, this.env, this.ctx);
     if (url.pathname === callbackPath && request.method === "GET") return finishLogin(request, this.env);
     if (url.pathname === "/auth/logout" && request.method === "POST") return logout(request);
     if (url.pathname === signedOutPath && request.method === "GET") {

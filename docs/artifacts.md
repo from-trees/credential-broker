@@ -26,3 +26,59 @@ BROKER_ARTIFACTS_POLICIES={"metis-execution":{"example/repo":{"binding":"ARTIFAC
 The TTL defaults to 300 seconds and can be set from 60 to 900 seconds. Omit `scope` for read-only access. Only an explicit publisher policy can issue write credentials. Deploy the broker release before installing Métis bindings. Use dedicated non-production resources for live integration validation.
 
 `pnpm verify` exercises the Worker and native Artifacts API in local workerd with the Cloudflare Artifacts simulator and synthetic repositories. An isolated deployed Worker exercised repository resolution, token issuance, Git upload-pack and receive-pack authorization, replacement, revocation, and concurrent grants against dedicated test resources. A hosted Métis run with Codex and native review is a separate integration check.
+
+## Read-only Git from Codex Cloud
+
+The broker serves Git smart HTTP on its configured HTTPS admin host under
+`/git/<namespace>/<repo>.git`. It requires an independent machine key for
+each enabled repository. Browser sessions and Métis policies do not grant
+access. Without a matching `codex-git` policy the route returns 404.
+
+1. Generate a unique 32-byte random key encoded as 64 lowercase hex characters
+   in a password manager. Compute the lowercase SHA-256 hex digest of the
+   **ASCII key** without a newline. Keep the key out of Git, logs, chat and
+   direct environment variables.
+2. Add a `codex-git` entry to the existing protected
+   `BROKER_ARTIFACTS_POLICIES` object. Preserve other entries. Use the
+   enrolled namespace binding and canonical remote. This example uses
+   synthetic values. Replace the digest before release.
+
+   ```json
+   {
+     "codex-git": {
+       "example/repo": {
+         "binding": "ARTIFACTS_REPOS_EXAMPLE",
+         "remote": "https://ffffffffffffffffffffffffffffffff.artifacts.cloudflare.net/git/example/repo.git",
+         "scope": "read",
+         "ttl": 60,
+         "clientSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+       }
+     }
+   }
+   ```
+
+3. Release through the reviewed main workflow. In the Codex Cloud environment
+   add an HTTP secret named `CODEX_GIT_KEY` containing the original key,
+   allowed only on the broker host. Every task with access to this secret
+   can read this repository. Restrict environment membership accordingly.
+4. Use the following in the environment start script with the real broker
+   URL and repository. Keep redirects disabled and the header URL-scoped.
+   The variable available inside Cloud is a placeholder that Cloud replaces
+   on matching outbound HTTPS requests.
+
+   ```sh
+   remote=https://broker.example.org/git/example/repo.git
+   export CODEX_GIT_AUTH="Authorization: Bearer ${CODEX_GIT_KEY:?Missing HTTP secret}"
+   git --config-env="http.$remote.extraHeader=CODEX_GIT_AUTH" -c http.followRedirects=false \
+     ls-remote --exit-code "$remote" refs/heads/main
+   git --config-env="http.$remote.extraHeader=CODEX_GIT_AUTH" -c http.followRedirects=false \
+     fetch "$remote" refs/heads/main:refs/remotes/artifacts/main
+   unset CODEX_GIT_AUTH
+   ```
+
+Each discovery or upload-pack request receives a separate read lease. The
+broker revokes it after upstream authorization and streams the Git response.
+Native expiry bounds interrupted transfers. No Artifacts token reaches Git.
+For rotation replace the digest through the release workflow and update the
+HTTP secret. To disable access remove the policy and release, then remove the
+HTTP secret. Neither change retracts previously downloaded objects.
