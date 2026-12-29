@@ -31,36 +31,20 @@ The TTL defaults to 300 seconds and can be set from 60 to 900 seconds. Omit `sco
 
 The broker serves Git smart HTTP on its configured HTTPS admin host under
 `/git/<namespace>/<repo>.git`. It requires an independent machine key for
-each enabled repository. Browser sessions and Métis policies do not grant
-access. Without a matching `codex-git` policy the route returns 404.
+each enabled repository. The existing Métis execution read allowlist
+determines eligible repositories. Only an owner can register a key.
+A browser session alone cannot fetch Git data.
 
-1. Generate a unique 32-byte random key encoded as 64 lowercase hex characters
-   in a password manager. Compute the lowercase SHA-256 hex digest of the
-   **ASCII key** without a newline. Keep the key out of Git, logs, chat and
-   direct environment variables.
-2. Add a `codex-git` entry to the existing protected
-   `BROKER_ARTIFACTS_POLICIES` object. Preserve other entries. Use the
-   enrolled namespace binding and canonical remote. This example uses
-   synthetic values. Replace the digest before release.
-
-   ```json
-   {
-     "codex-git": {
-       "example/repo": {
-         "binding": "ARTIFACTS_REPOS_EXAMPLE",
-         "remote": "https://ffffffffffffffffffffffffffffffff.artifacts.cloudflare.net/git/example/repo.git",
-         "scope": "read",
-         "ttl": 60,
-         "clientSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-       }
-     }
-   }
-   ```
-
-3. Release through the reviewed main workflow. In the Codex Cloud environment
-   add an HTTP secret named `CODEX_GIT_KEY` containing the original key,
-   allowed only on the broker host. Every task with access to this secret
-   can read this repository. Restrict environment membership accordingly.
+1. Sign in as an owner and open **Connected accounts → Service credentials →
+   Codex Git access** (`/v1/admin/codex-git`).
+2. Find the repository and select **Generate key**. Credentials generates
+   a random 32-byte key and shows its hex encoding once. It stores an encrypted
+   SHA-256 verifier tied to this repository, binding and canonical remote.
+   If the repository is missing, check the native namespace binding and
+   existing read allowlist. No separate Codex deployment policy is required.
+3. Save the displayed value as a Codex Cloud HTTP secret named `CODEX_GIT_KEY`,
+   allowed only on the broker host. Keep the key out of Git, chat and logs.
+   Every task with access to this secret can read this repository.
 4. Use the following in the environment start script with the real broker
    URL and repository. Keep redirects disabled and the header URL-scoped.
    The variable available inside Cloud is a placeholder that Cloud replaces
@@ -79,6 +63,7 @@ access. Without a matching `codex-git` policy the route returns 404.
 Each discovery or upload-pack request receives a separate read lease. The
 broker revokes it after upstream authorization and streams the Git response.
 Native expiry bounds interrupted transfers. No Artifacts token reaches Git.
-For rotation replace the digest through the release workflow and update the
-HTTP secret. To disable access remove the policy and release, then remove the
-HTTP secret. Neither change retracts previously downloaded objects.
+Select **Rotate key** to replace the key, then update the HTTP secret.
+**Revoke access** blocks new requests immediately. Remove the HTTP secret
+after revocation. Neither operation requires a release or retracts downloaded
+objects. The previous deployment-based Codex digest is no longer accepted.
