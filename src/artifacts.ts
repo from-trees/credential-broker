@@ -2,7 +2,7 @@ import { acceptLease } from "./lease";
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 
 type Scope = "read" | "write";
-type Application = "metis-execution" | "metis-publisher";
+type Application = "metis-execution" | "metis-publisher" | "codex-git";
 type Repository = { binding: string; remote: string; scope: Scope; ttl: number };
 type CredentialRequest = { taskId: string; repository: string; deadline: number };
 type Identity = CredentialRequest & { application: Application; target: Repository };
@@ -41,6 +41,8 @@ function policy(env: ArtifactsBindings, application: Application, repository: st
     const repositories = applications[application];
     if (!Object.hasOwn(repositories, repository)) return;
     const row = repositories[repository];
+    if (application === "codex-git" &&
+        (typeof row.clientSha256 !== "string" || !/^[a-f0-9]{64}$/.test(row.clientSha256))) return;
     const ttl = row.ttl ?? 300;
     const url = new URL(row.remote);
     if (url.protocol !== "https:" || !/^[a-f0-9]{32}\.artifacts\.cloudflare\.net$/.test(url.hostname) ||
@@ -60,7 +62,7 @@ export function artifactsHealth(env: ArtifactsBindings) {
     const applications = JSON.parse(env.ARTIFACTS_POLICIES);
     const entries = Object.entries(applications);
     return entries.length > 0 && entries.every(([application, repositories]) =>
-      (application === "metis-execution" || application === "metis-publisher") &&
+      (application === "metis-execution" || application === "metis-publisher" || application === "codex-git") &&
       repositories && typeof repositories === "object" && Object.keys(repositories).length > 0 &&
       Object.keys(repositories).every(repository => policy(env, application, repository)))
       ? "configured" : "misconfigured";
@@ -223,5 +225,64 @@ export class ArtifactsLease extends DurableObject<ArtifactsBindings> {
     } else {
       await this.close();
     }
+  }
+}
+
+// Smart HTTP reads only. Never pass a caller-supplied URL, auth header or
+// redirect to the Artifacts service. Each exchange owns an independent lease.
+export async function artifactsGit(request: Request, env: ArtifactsBindings, ctx: ExecutionContext) {
+  const failure = (status: number) => new Response(null, { status, headers: { "Cache-Control": "no-store" } });
+  const url = new URL(request.url);
+  const match = /^\/git\/([^/]+\/[^/]+)\.git\/(info\/refs|git-upload-pack)$/.exec(url.pathname);
+  if (!match) return failure(404);
+  const repository = match[1]!;
+  const discover = match[2] === "info/refs";
+  const suffix = discover ? "/info/refs?service=git-upload-pack" : "/git-upload-pack";
+  if (url.pathname + url.search !== "/git/" + repository + ".git" + suffix ||
+      request.method !== (discover ? "GET" : "POST") ||
+      (!discover && request.headers.get("Content-Type") !== "application/x-git-upload-pack-request")) {
+    return failure(404);
+  }
+  const application = "codex-git";
+  const target = policy(env, application, repository);
+  const key = /^Bearer ([a-f0-9]{64})$/.exec(request.headers.get("Authorization") ?? "");
+  if (!target || !key) return failure(404);
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(key[1]));
+  const expected: string = JSON.parse(env.ARTIFACTS_POLICIES!)[application][repository].clientSha256;
+  const bytes = Uint8Array.from(expected.match(/../g)!, pair => parseInt(pair, 16));
+  const subtle = crypto.subtle as SubtleCrypto & { timingSafeEqual(a: ArrayBuffer, b: Uint8Array): boolean };
+  if (!subtle.timingSafeEqual(hash, bytes)) return failure(404);
+
+  const headers = new Headers({ "Accept-Encoding": "identity" });
+  const protocol = request.headers.get("Git-Protocol");
+  if (protocol === "version=2" || protocol === "version=1") headers.set("Git-Protocol", protocol);
+  if (!discover) {
+    headers.set("Content-Type", "application/x-git-upload-pack-request");
+    const encoding = request.headers.get("Content-Encoding");
+    if (encoding && encoding !== "gzip") return failure(415);
+    if (encoding) headers.set("Content-Encoding", encoding);
+  }
+
+  const taskId = crypto.randomUUID();
+  const lease = env.ARTIFACTS_LEASES.getByName(JSON.stringify([application, taskId]));
+  try {
+    const grant = await lease.issue({ taskId, application, repository, target, deadline: Date.now() + 120_000 });
+    if (grant.kind !== "granted" || grant.scope !== "read") return failure(503);
+    headers.set("Authorization", "Bearer " + grant.token);
+    const response = await fetch(target.remote + suffix, {
+      method: request.method, headers, body: request.body, redirect: "manual", cache: "no-store",
+    });
+    const type = discover ? "application/x-git-upload-pack-advertisement" : "application/x-git-upload-pack-result";
+    if (response.status !== 200 || response.headers.get("Content-Type") !== type) {
+      await response.body?.cancel();
+      return failure(502);
+    }
+    return new Response(response.body, { headers: { "Content-Type": type, "Cache-Control": "no-store" } });
+  } catch {
+    return failure(502);
+  } finally {
+    // Authorization has completed by the time upstream returns headers.
+    // The lease alarm also covers interrupted requests.
+    ctx.waitUntil(lease.close());
   }
 }

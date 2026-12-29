@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -59,6 +60,10 @@ test("Worker service bindings enforce task/repository permissions using native A
     stdin: { contents: fixtureSource, resolveDir: process.cwd() },
     bundle: true, format: "esm", external: ["cloudflare:workers"], write: false,
   });
+  const key = "a".repeat(64);
+  const issued = new Set();
+  let simulator;
+  let redirect = false;
   const runtime = new Miniflare(convertV4MiniflareOptions({ workers: [
     {
       name: "broker",
@@ -66,7 +71,25 @@ test("Worker service bindings enforce task/repository permissions using native A
       compatibilityDate: "2026-11-29",
       artifacts: { ARTIFACTS_REPOS_TEST: { namespace: "default" } },
       durableObjects: { ARTIFACTS_LEASES: { className: "FixtureLease", useSQLite: true } },
-      bindings: { ARTIFACTS_POLICIES: JSON.stringify({
+      outboundService: async req => {
+        const url = new URL(req.url);
+        assert.equal(url.origin + url.pathname.split(".git")[0] + ".git", expected("synthetic"));
+        assert.equal(req.headers.has("Cookie"), false);
+        const auth = req.headers.get("Authorization");
+        assert.notEqual(auth, "Bearer " + key);
+        issued.add(auth);
+        if (redirect) return Response.redirect("https://invalid.example/");
+        return fetch(simulator + url.pathname.split(".git")[1] + url.search, {
+          method: req.method, headers: req.headers, body: req.body, duplex: "half",
+        });
+      },
+      bindings: { ADMIN_HOST: "broker.invalid", ARTIFACTS_POLICIES: JSON.stringify({
+        "codex-git": {
+          "default/synthetic": {
+            binding: "ARTIFACTS_REPOS_TEST", remote: expected("synthetic"), ttl: 60,
+            clientSha256: createHash("sha256").update(key).digest("hex"),
+          },
+        },
         "metis-execution": {
           "default/synthetic": { binding: "ARTIFACTS_REPOS_TEST", remote: expected("synthetic"), ttl: 60 },
           "default/other": { binding: "ARTIFACTS_REPOS_TEST", remote: expected("other") },
@@ -132,6 +155,32 @@ test("Worker service bindings enforce task/repository permissions using native A
   await gitAccess(primary.remote, write.token, push, dir);
   await gitAccess(primary.remote, second.token, ["fetch", primary.remote, "refs/heads/synthetic"], dir);
   await assert.rejects(gitAccess(other.remote, first.token, ["ls-remote", other.remote], dir));
+
+  simulator = primary.remote;
+  const base = "https://broker.invalid/git/default/synthetic.git";
+  const discovery = "/info/refs?service=git-upload-pack";
+  const headers = { Authorization: "Bearer " + key, Cookie: "private=fixture" };
+  for (const [url, auth] of [
+    [base + discovery, {}], [base + discovery, { Authorization: "Bearer " + "b".repeat(64) }],
+    [base.replace("synthetic", "other") + discovery, headers],
+    [base + discovery.replace("upload", "receive"), headers], [base + discovery + "&extra=1", headers],
+  ]) assert.equal((await publicWorker.fetch(url, { headers: auth })).status, 404);
+  assert.equal(issued.size, 0);
+  redirect = true;
+  assert.equal((await publicWorker.fetch(base + discovery, { headers })).status, 502);
+  redirect = false;
+  const proxy = new Miniflare(convertV4MiniflareOptions({
+    modules: true, compatibilityDate: "2026-11-29",
+    script: `export default { fetch(req) { const url = new URL(req.url);
+      return fetch("https://broker.invalid" + url.pathname + url.search, req); } }`,
+    outboundService: req => publicWorker.fetch(req),
+  }));
+  t.after(() => proxy.dispose());
+  const remote = new URL(new URL(base).pathname, await proxy.ready).href;
+  await gitAccess(remote, key, ["clone", "-b", "synthetic", remote, "via-proxy"], dir);
+  await gitAccess(remote, key, ["fetch", remote, "refs/heads/synthetic"], dir);
+  await assert.rejects(gitAccess(remote, key, ["push", remote, "HEAD:refs/heads/blocked"], dir));
+  assert.ok(issued.size >= 4);
 
   const replacement = await call("EXECUTION", "issue", request);
   assert.equal(replacement.kind, "granted");
