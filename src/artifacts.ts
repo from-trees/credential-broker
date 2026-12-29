@@ -1,3 +1,4 @@
+import type { ServiceBindings } from "./service-credential";
 import { acceptLease } from "./lease";
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 
@@ -33,7 +34,7 @@ function binding(env: ArtifactsBindings, name: string): Artifacts | undefined {
 const repositoryPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const taskPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 
-function policy(env: ArtifactsBindings, application: Application, repository: string): Repository | undefined {
+function policy(env: ArtifactsBindings, application: Exclude<Application, "codex-git">, repository: string): Repository | undefined {
   try {
     if (!repositoryPattern.test(repository)) return;
     const applications = JSON.parse(env.ARTIFACTS_POLICIES ?? "{}");
@@ -41,8 +42,6 @@ function policy(env: ArtifactsBindings, application: Application, repository: st
     const repositories = applications[application];
     if (!Object.hasOwn(repositories, repository)) return;
     const row = repositories[repository];
-    if (application === "codex-git" &&
-        (typeof row.clientSha256 !== "string" || !/^[a-f0-9]{64}$/.test(row.clientSha256))) return;
     const ttl = row.ttl ?? 300;
     const url = new URL(row.remote);
     if (url.protocol !== "https:" || !/^[a-f0-9]{32}\.artifacts\.cloudflare\.net$/.test(url.hostname) ||
@@ -62,7 +61,7 @@ export function artifactsHealth(env: ArtifactsBindings) {
     const applications = JSON.parse(env.ARTIFACTS_POLICIES);
     const entries = Object.entries(applications);
     return entries.length > 0 && entries.every(([application, repositories]) =>
-      (application === "metis-execution" || application === "metis-publisher" || application === "codex-git") &&
+      (application === "metis-execution" || application === "metis-publisher") &&
       repositories && typeof repositories === "object" && Object.keys(repositories).length > 0 &&
       Object.keys(repositories).every(repository => policy(env, application, repository)))
       ? "configured" : "misconfigured";
@@ -72,7 +71,7 @@ export function artifactsHealth(env: ArtifactsBindings) {
 }
 
 abstract class ArtifactsApplication extends WorkerEntrypoint<ArtifactsBindings> {
-  protected abstract application: Application;
+  protected abstract application: Exclude<Application, "codex-git">;
   private lease(taskId: string) {
     return this.env.ARTIFACTS_LEASES.getByName(JSON.stringify([this.application, taskId]));
   }
@@ -228,9 +227,24 @@ export class ArtifactsLease extends DurableObject<ArtifactsBindings> {
   }
 }
 
+// A deployment can make a read target eligible, but only an owner can grant access.
+export function gitTarget(env: ArtifactsBindings, repository: string) {
+  const target = policy(env, "metis-execution", repository);
+  if (target?.scope === "read") return { ...target, ttl: 60 };
+}
+
+export function gitRepositories(env: ArtifactsBindings) {
+  const rows = JSON.parse(env.ARTIFACTS_POLICIES ?? "{}")?.["metis-execution"] ?? {};
+  return Object.keys(rows).filter(name => gitTarget(env, name)).sort();
+}
+
+export function gitRegistration(env: ServiceBindings, repository: string) {
+  return env.SERVICE_CREDENTIALS.getByName("codex-git/" + repository);
+}
+
 // Smart HTTP reads only. Never pass a caller-supplied URL, auth header or
 // redirect to the Artifacts service. Each exchange owns an independent lease.
-export async function artifactsGit(request: Request, env: ArtifactsBindings, ctx: ExecutionContext) {
+export async function artifactsGit(request: Request, env: ArtifactsBindings & ServiceBindings, ctx: ExecutionContext) {
   const failure = (status: number) => new Response(null, { status, headers: { "Cache-Control": "no-store" } });
   const url = new URL(request.url);
   const match = /^\/git\/([^/]+\/[^/]+)\.git\/(info\/refs|git-upload-pack)$/.exec(url.pathname);
@@ -244,11 +258,14 @@ export async function artifactsGit(request: Request, env: ArtifactsBindings, ctx
     return failure(404);
   }
   const application = "codex-git";
-  const target = policy(env, application, repository);
+  const target = gitTarget(env, repository);
   const key = /^Bearer ([a-f0-9]{64})$/.exec(request.headers.get("Authorization") ?? "");
   if (!target || !key) return failure(404);
   const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(key[1]));
-  const expected: string = JSON.parse(env.ARTIFACTS_POLICIES!)[application][repository].clientSha256;
+  const record = await gitRegistration(env, repository).current().catch(() => null);
+  if (!record || record.remote !== target.remote || record.binding !== target.binding) return failure(404);
+  const expected = record.clientSha256;
+  if (!expected || !/^[a-f0-9]{64}$/.test(expected)) return failure(404);
   const bytes = Uint8Array.from(expected.match(/../g)!, pair => parseInt(pair, 16));
   const subtle = crypto.subtle as SubtleCrypto & { timingSafeEqual(a: ArrayBuffer, b: Uint8Array): boolean };
   if (!subtle.timingSafeEqual(hash, bytes)) return failure(404);

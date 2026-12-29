@@ -14,7 +14,7 @@ export { DeploymentLease } from "./deployment";
 import { Credential } from "./credential";
 import { nativeCredential, nativeSessionLimit, type NativeCodexBindings } from "./native-codex";
 
-import { artifactsGit, artifactsHealth, type ArtifactsBindings } from "./artifacts";
+import { gitRegistration, gitRepositories, gitTarget, artifactsGit, artifactsHealth, type ArtifactsBindings } from "./artifacts";
 
 export { ArtifactsLease, MetisArtifactsExecution, MetisArtifactsPublisher } from "./artifacts";
 export { Credential };
@@ -215,7 +215,7 @@ export default class Broker extends WorkerEntrypoint<Env> {
       if (await identify(request, this.env)) return new Response(null, { status: 303, headers: { Location: "/", "Cache-Control": "no-store" } });
       return signedOutPage("/");
     }
-    const ownerPage = [runnerAdmin, mailPath, deploymentAdmin, servicesPath, workspaceKeysPath].includes(url.pathname);
+    const ownerPage = [gitAdmin, runnerAdmin, mailPath, deploymentAdmin, servicesPath, workspaceKeysPath].includes(url.pathname);
     if (request.method !== "GET" && (request.method !== "POST" || (url.pathname !== consolePath && !ownerPage))) {
       return reply("Method not allowed", 405);
     }
@@ -236,6 +236,7 @@ export default class Broker extends WorkerEntrypoint<Env> {
     if (ownerPage) {
       if (identity.role !== "owner") return reply("Access denied", 403);
       try {
+        if (url.pathname === gitAdmin) return await manageGit(request, this.env, identity.subject);
         if (url.pathname === runnerAdmin) {
           const result=await manageRunnerFlag(request,this.env,identity.subject,page);
           return typeof result==="string"?reply(result,200,"text/html; charset=utf-8",{referrerPolicy:"same-origin"}):result;
@@ -296,7 +297,7 @@ export default class Broker extends WorkerEntrypoint<Env> {
               sessionLossDescription(session.lastResolvedLoss) + "</details>" : "") + "</div>").join("");
         // The browser needs the same-origin form POST's Origin for the CSRF check.
         return reply(page(description, "Codex · ChatGPT Business", identity.role === "owner" ?
-          '<section><h2>Service credentials</h2><a href="' + servicesPath + '">Manage accounts and service access</a><p><a href="' + runnerAdmin + '">CI runner access</a></p></section><section><h2>Resend</h2><a href="' + mailPath + '">Manage sending credential</a></section><section><h2>GitHub deployments</h2><a href="' + deploymentAdmin + '">Manage deployment credentials and policies</a></section><section><h2>Workspace OIDC</h2><a href="' + workspaceKeysPath + '">Install workspace encryption keys</a></section>' : ""), 200, "text/html; charset=utf-8", { referrerPolicy: "same-origin" });
+          '<section><h2>Service credentials</h2><a href="' + servicesPath + '">Manage accounts and service access</a><p><a href="' + gitAdmin + '">Codex Git access</a></p><p><a href="' + runnerAdmin + '">CI runner access</a></p></section><section><h2>Resend</h2><a href="' + mailPath + '">Manage sending credential</a></section><section><h2>GitHub deployments</h2><a href="' + deploymentAdmin + '">Manage deployment credentials and policies</a></section><section><h2>Workspace OIDC</h2><a href="' + workspaceKeysPath + '">Install workspace encryption keys</a></section>' : ""), 200, "text/html; charset=utf-8", { referrerPolicy: "same-origin" });
       }
       const account = await this.env.CREDENTIALS.getByName(identity.namespace).status();
       return reply(JSON.stringify({
@@ -308,4 +309,53 @@ export default class Broker extends WorkerEntrypoint<Env> {
       return reply("Status unavailable", 503);
     }
   }
+}
+
+const gitAdmin = "/v1/admin/codex-git";
+
+async function manageGit(request: Request, env: Env, actor: string) {
+  const html = (content: string) => reply(page(content, "Codex Git access"), 200,
+    "text/html; charset=utf-8", { referrerPolicy: "same-origin" });
+  const back = '<p><a href="/">Connected accounts</a></p>';
+  if (request.method === "POST") {
+    if (request.headers.get("Origin") !== new URL(request.url).origin) return reply("Access denied", 403);
+    if (request.headers.get("Content-Type")?.split(";")[0] !== "application/x-www-form-urlencoded")
+      return reply("Expected a form", 415);
+    const form = new URLSearchParams(await smallBody(request) ?? "");
+    const repo = form.get("repository") ?? "";
+    const version = form.get("version") ?? "";
+    const action = form.get("action");
+    const target = gitTarget(env, repo);
+    if (!target || !/^\d{1,12}$/.test(version)) return reply("Invalid repository or revision", 400);
+
+    let key = "";
+    let value = null;
+    if (action === "generate") {
+      const hex = (bytes: Uint8Array) => Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
+      key = hex(crypto.getRandomValues(new Uint8Array(32)));
+      const clientSha256 = hex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(key))));
+      value = { clientSha256, remote: target.remote, binding: target.binding };
+    } else if (action !== "revoke") return reply("Invalid action", 400);
+    if (!await gitRegistration(env, repo).replace(Number(version), value, actor))
+      return reply("Access changed. Reload before editing.", 409);
+    if (key) return html(`<p>Read access granted for <strong>${repo}</strong>.</p>
+      <p>Copy this key now. You cannot view it again.</p><pre>${key}</pre>
+      <p>Save it as the Codex Cloud HTTP secret <code>CODEX_GIT_KEY</code> restricted to
+      <code>${new URL(request.url).hostname}</code>. Keep it out of chat and repository files.</p>
+      <p><a href="${gitAdmin}">Return to Codex Git access</a></p>`);
+    return new Response(null, { status: 303, headers: { Location: gitAdmin, "Cache-Control": "no-store" } });
+  }
+
+  // Only validated repository slugs from the read allowlist are interpolated.
+  const cards = await Promise.all(gitRepositories(env).map(async repo => {
+    const { version, configured } = await gitRegistration(env, repo).status();
+    const fields = `<input type="hidden" name="repository" value="${repo}">
+      <input type="hidden" name="version" value="${version}">`;
+    return `<div class="codex-session services"><h3>${repo}</h3>
+      <p>${configured ? "Registered. Replacing the key immediately disables the previous key." : "No key registered."}</p>
+      <form method="post">${fields}<button name="action" value="generate">${configured ? "Rotate key" : "Generate key"}</button></form>
+      ${configured ? `<form method="post">${fields}<button name="action" value="revoke">Revoke access</button></form>` : ""}</div>`;
+  }));
+  return html("<p>Codex Cloud can clone and fetch each registered repository. Pushes are blocked.</p>" +
+    (cards.join("") || "<p>No Artifacts repositories are configured for read access.</p>") + back);
 }

@@ -1,3 +1,4 @@
+import { bindings, broker, custos, provider, signIn } from "./owner-fixture.mjs";
 import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
@@ -15,7 +16,7 @@ const expected = name => `https://${account}.artifacts.cloudflare.net/git/defaul
 const fixtureSource = `
   import { WorkerEntrypoint } from "cloudflare:workers";
   import { ArtifactsLease, artifactsHealth } from "./src/artifacts";
-  export { default, MetisArtifactsExecution, MetisArtifactsPublisher } from "./src/index";
+  export { default, ServiceCredential, MetisArtifactsExecution, MetisArtifactsPublisher } from "./src/index";
   export class FixtureLease extends ArtifactsLease {
     constructor(ctx, env) {
       // workerd's local Artifacts simulator serves Git over loopback. Normalize
@@ -60,7 +61,7 @@ test("Worker service bindings enforce task/repository permissions using native A
     stdin: { contents: fixtureSource, resolveDir: process.cwd() },
     bundle: true, format: "esm", external: ["cloudflare:workers"], write: false,
   });
-  const key = "a".repeat(64);
+
   const issued = new Set();
   let simulator;
   let redirect = false;
@@ -70,9 +71,10 @@ test("Worker service bindings enforce task/repository permissions using native A
       modules: [{ type: "ESModule", path: "broker.mjs", contents: script.text }],
       compatibilityDate: "2026-11-29",
       artifacts: { ARTIFACTS_REPOS_TEST: { namespace: "default" } },
-      durableObjects: { ARTIFACTS_LEASES: { className: "FixtureLease", useSQLite: true } },
+      durableObjects: { SERVICE_CREDENTIALS: { className: "ServiceCredential", useSQLite: true }, ARTIFACTS_LEASES: { className: "FixtureLease", useSQLite: true } },
       outboundService: async req => {
         const url = new URL(req.url);
+        if (url.origin === custos) return provider(req);
         assert.equal(url.origin + url.pathname.split(".git")[0] + ".git", expected("synthetic"));
         assert.equal(req.headers.has("Cookie"), false);
         const auth = req.headers.get("Authorization");
@@ -83,13 +85,11 @@ test("Worker service bindings enforce task/repository permissions using native A
           method: req.method, headers: req.headers, body: req.body, duplex: "half",
         });
       },
-      bindings: { ADMIN_HOST: "broker.invalid", ARTIFACTS_POLICIES: JSON.stringify({
-        "codex-git": {
-          "default/synthetic": {
-            binding: "ARTIFACTS_REPOS_TEST", remote: expected("synthetic"), ttl: 60,
-            clientSha256: createHash("sha256").update(key).digest("hex"),
-          },
-        },
+      bindings: {
+        ...bindings, ADMIN_HOST: "broker.example",
+        ADMIN_ROLES: JSON.stringify({ alice: "owner", bob: "operator" }),
+        KEYRING: JSON.stringify({ active: "test", keys: { test: Buffer.alloc(32, 1).toString("base64") } }),
+        ARTIFACTS_POLICIES: JSON.stringify({
         "metis-execution": {
           "default/synthetic": { binding: "ARTIFACTS_REPOS_TEST", remote: expected("synthetic"), ttl: 60 },
           "default/other": { binding: "ARTIFACTS_REPOS_TEST", remote: expected("other") },
@@ -157,8 +157,41 @@ test("Worker service bindings enforce task/repository permissions using native A
   await assert.rejects(gitAccess(other.remote, first.token, ["ls-remote", other.remote], dir));
 
   simulator = primary.remote;
-  const base = "https://broker.invalid/git/default/synthetic.git";
+  const base = "https://broker.example/git/default/synthetic.git";
   const discovery = "/info/refs?service=git-upload-pack";
+  const admin = broker + "/v1/admin/codex-git";
+  const owner = await signIn(runtime, "alice");
+  const operator = await signIn(runtime, "bob");
+  const getPage = cookie => runtime.dispatchFetch(admin, { headers: { Cookie: cookie } });
+  const submit = (version, action, cookie = owner, origin = broker, repository = "default/synthetic") =>
+    runtime.dispatchFetch(admin, {
+      method: "POST", redirect: "manual",
+      headers: { Cookie: cookie, Origin: origin, "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ version, action, repository }).toString(),
+    });
+  const generate = async version => {
+    const response = await submit(version, "generate");
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("Cache-Control"), "no-store");
+    const key = (await response.text()).match(/<pre>([a-f0-9]{64})<\/pre>/)?.[1];
+    assert.ok(key);
+    const page = await (await getPage(owner)).text();
+    assert.ok(page.includes("Revoke access") && !page.includes(key));
+    return key;
+  };
+  assert.equal((await getPage(operator)).status, 403);
+  assert.equal((await submit(0, "generate", operator)).status, 403);
+  assert.equal((await submit(0, "generate", owner, "https://other.example")).status, 403);
+  assert.equal((await submit(0, "generate", owner, broker, "default/unlisted")).status, 400);
+  assert.equal((await submit(0, "register")).status, 400);
+  const key = await generate(0);
+  const registrations = await runtime.getDurableObjectNamespace("SERVICE_CREDENTIALS", "broker");
+  const saved = await registrations.getByName("codex-git/default/synthetic").current();
+  assert.deepEqual(saved, {
+    clientSha256: createHash("sha256").update(key).digest("hex"),
+    binding: "ARTIFACTS_REPOS_TEST", remote: expected("synthetic"),
+  });
+  assert.equal((await submit(0, "generate")).status, 409);
   const headers = { Authorization: "Bearer " + key, Cookie: "private=fixture" };
   for (const [url, auth] of [
     [base + discovery, {}], [base + discovery, { Authorization: "Bearer " + "b".repeat(64) }],
@@ -172,7 +205,7 @@ test("Worker service bindings enforce task/repository permissions using native A
   const proxy = new Miniflare(convertV4MiniflareOptions({
     modules: true, compatibilityDate: "2026-11-29",
     script: `export default { fetch(req) { const url = new URL(req.url);
-      return fetch("https://broker.invalid" + url.pathname + url.search, req); } }`,
+      return fetch("https://broker.example" + url.pathname + url.search, req); } }`,
     outboundService: req => publicWorker.fetch(req),
   }));
   t.after(() => proxy.dispose());
@@ -181,6 +214,13 @@ test("Worker service bindings enforce task/repository permissions using native A
   await gitAccess(remote, key, ["fetch", remote, "refs/heads/synthetic"], dir);
   await assert.rejects(gitAccess(remote, key, ["push", remote, "HEAD:refs/heads/blocked"], dir));
   assert.ok(issued.size >= 4);
+  const rotated = await generate(1);
+  assert.notEqual(rotated, key);
+  await assert.rejects(gitAccess(remote, key, ["ls-remote", remote], dir));
+  await gitAccess(remote, rotated, ["ls-remote", remote], dir);
+  assert.equal((await submit(1, "revoke")).status, 409);
+  assert.equal((await submit(2, "revoke")).status, 303);
+  await assert.rejects(gitAccess(remote, rotated, ["ls-remote", remote], dir));
 
   const replacement = await call("EXECUTION", "issue", request);
   assert.equal(replacement.kind, "granted");
